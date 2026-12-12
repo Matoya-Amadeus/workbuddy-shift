@@ -428,14 +428,21 @@ export function renewalBannerModel(
           : items,
     };
   }
-  // 迁移期只统计 unknown：这个分支的账号必然需要逐个处理，队列非空。
+  // 下面两段说明只在「非危险」分支复用。`queueTail` 里的「点右侧」必须与按钮渲染条件
+  // （`guide.remaining > 0`）同步：队列为空时写它，就是让用户去找一个不存在的按钮。
+  const blockedHead = "被阻止的账号不会发出刷新令牌请求（0 次），也没有账号库写入。";
+  const queueTail =
+    "点右侧「逐个处理」可以按队列一个一个走完（每个账号只需登录一次），逐账号的恢复步骤见下方对应卡片。";
+  // 横幅计数是**全部档位**的，队列只含**当前档位**（`page.visibleAccounts`）：
+  // 两者不一致时（待处理的号在另一个 tab 里）只能说明「这个档位没有要动手的」。
+  const idleTail =
+    "当前这个档位没有需要你动手的账号（待处理的号可能在另一个档位），切过去后按钮才会出现。";
+  // 迁移期只统计 unknown。队列仍可能为空（见上），所以正文要按队列分流。
   if (migration > 0) {
     return {
       tone: "warning",
       title: `迁移期：${migration} 个账号当前不会自动续期`,
-      body:
-        "被阻止的账号不会发出刷新令牌请求（0 次），也没有账号库写入。" +
-        "点右侧「逐个处理」可以按队列一个一个走完（每个账号只需登录一次），逐账号的恢复步骤见下方对应卡片。",
+      body: blockedHead + (actionable > 0 ? queueTail : idleTail),
       items,
     };
   }
@@ -455,6 +462,20 @@ export function renewalBannerModel(
       body:
         "这些账号由官方客户端持有：本机不会替它们发刷新请求（这是切号后的正常状态）。" +
         "不需要任何操作；要切走时直接切号即可（有登录态快照时无需重新授权）。",
+      items,
+    };
+  }
+  // 兜底：被闸门挡住、但既不是 unknown 也不是 official_client（`handoff_pending` 等）。
+  // 落进下面的「就绪」会谎称这些号都由本机续期 —— 它们其实不会，号会在无人察觉时停刷。
+  if (blocked > 0) {
+    return {
+      tone: "warning",
+      title: `${blocked} 个账号当前不会自动续期（交接处理中）`,
+      body:
+        blockedHead +
+        (actionable > 0
+          ? queueTail
+          : "这些账号正在交接处理中，本机暂不替它们发刷新令牌请求；当前没有需要你动手的账号。"),
       items,
     };
   }

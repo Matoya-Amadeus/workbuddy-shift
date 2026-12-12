@@ -327,6 +327,22 @@ describe("续期所有权：账号页顶部状态条", () => {
     expect(model?.title).toContain("迁移期");
     expect(model?.body).toContain("逐个处理");
   });
+
+  it("交接处理中（handoff_pending）不得落进「全部就绪」", () => {
+    const model = renewalBannerModel(snapshot([entry("a", "handoff_pending", false)]), 1);
+    expect(model?.tone).toBe("warning");
+    expect(model?.title).not.toContain("就绪");
+    expect(model?.title).toContain("不会自动续期");
+    expect(model?.body).toContain("逐个处理");
+  });
+
+  it("迁移期但当前档位无待办：正文不得再提「逐个处理」", () => {
+    const model = renewalBannerModel(snapshot([entry("a", "unknown", false)]), 0);
+    expect(model?.tone).toBe("warning");
+    expect(model?.title).toContain("迁移期");
+    expect(model?.body).not.toContain("逐个处理");
+    expect(model?.body).toContain("另一个档位");
+  });
 });
 
 describe("续期所有权：工具栏「续期当前档位」门控", () => {
