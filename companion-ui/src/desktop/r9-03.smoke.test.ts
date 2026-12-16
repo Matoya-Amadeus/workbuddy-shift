@@ -41,6 +41,13 @@ describe('project label', () => {
     }
   });
 
+  it('treats the third-generation generated name as a task, not raw digits', () => {
+    // 新版客户端给「无归属项目」会话的临时空间：紧凑时间戳 + 随机串。
+    for (const project of ['20261205145652-y1rm9lu9', '202612091615-nw9gv2tv']) {
+      expect(railProjectLabel({source: 'workbuddy', project}, 'WorkBuddy')).toBe('任务');
+    }
+  });
+
   it('keeps a real folder name and an impossible date unchanged', () => {
     expect(railProjectLabel({source: 'workbuddy', project: 'ResumeForge'}, 'WorkBuddy')).toBe('ResumeForge');
     // 日期合法性校验保留：45 月 99 时不能编出一个「任务」。

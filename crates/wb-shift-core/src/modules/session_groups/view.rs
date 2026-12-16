@@ -1297,12 +1297,14 @@ pub(super) fn workbuddy_project_label(
         .and_then(|row| row.get("spaceName"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|name| !name.is_empty());
+        .filter(|name| !name.is_empty())
+        // 客户端自动生成的临时空间名不是项目名：继续按 cwd 口径判断，不冒充真实项目。
+        .filter(|name| !is_generated_space_name(name));
     match space_name {
         Some(name) => name.to_string(),
         None => {
             let dir = basename(cwd);
-            if is_timestamp_dir_name(&dir) {
+            if is_timestamp_dir_name(&dir) || is_generated_space_name(&dir) {
                 String::new()
             } else {
                 dir
@@ -2567,6 +2569,28 @@ mod project_label_tests {
         assert_eq!(
             project_label_of(SessionClient::CodebuddyIde, Some(&cwd_row)),
             "工作区 9a471842"
+        );
+    }
+
+    /// WorkBuddy 的自动生成临时空间名同样不当项目名：`spaceName` 与 `cwd` 两条线索都要拦。
+    #[test]
+    fn workbuddy_generated_space_names_are_not_project_labels() {
+        let cwd = r"D:/WorkBuddy_data/spaces/20261205145652-y1rm9lu9";
+        assert_eq!(
+            workbuddy_project_label(None, cwd, &HashMap::new()),
+            "",
+            "生成名目录不得当成项目名"
+        );
+        let row = json!({ "cwd": cwd, "spaceName": "20261205145652-y1rm9lu9" });
+        assert_eq!(
+            workbuddy_project_label(Some(&row), cwd, &HashMap::new()),
+            ""
+        );
+        // 同一个 cwd 但空间名是真名时照旧用真名。
+        let named = json!({ "cwd": cwd, "spaceName": "workbuddy-shift" });
+        assert_eq!(
+            workbuddy_project_label(Some(&named), cwd, &HashMap::new()),
+            "workbuddy-shift"
         );
     }
 
