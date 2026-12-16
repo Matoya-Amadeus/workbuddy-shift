@@ -78,6 +78,16 @@ impl Default for SwitchRequest {
     }
 }
 
+/// `POST /api/automation/sync-enabled`（ISS-05）：定时任务同步开关。
+///
+/// 字段与 Tauri 命令 `automation_sync_set_enabled(enabled: bool)` 逐字一致；
+/// 缺省 `false` = 默认关闭（与 core 的 `is_enabled` 缺省值同口径）。
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct AutomationSyncSetEnabledRequest {
+    pub(crate) enabled: bool,
+}
+
 /// 只带档位的请求体（`import-local`），body 可缺省。
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]

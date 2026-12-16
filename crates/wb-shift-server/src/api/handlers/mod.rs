@@ -2,6 +2,7 @@
 
 pub(crate) mod accounts;
 pub(crate) mod automation;
+pub(crate) mod automation_sync;
 pub(crate) mod checkin;
 pub(crate) mod client_paths;
 pub(crate) mod clients;
@@ -23,6 +24,7 @@ pub(crate) mod workbuddy_projects;
 
 pub(crate) use accounts::*;
 pub(crate) use automation::*;
+pub(crate) use automation_sync::*;
 pub(crate) use checkin::*;
 pub(crate) use client_paths::*;
 pub(crate) use clients::*;

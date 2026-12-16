@@ -103,6 +103,10 @@ const ROUTES: Record<string, Route> = {
   export_accounts_encrypted: { method: "POST", path: "/api/accounts/export-encrypted" },
   import_accounts_encrypted: { method: "POST", path: "/api/accounts/import-encrypted" },
   switch_account: { method: "POST", path: "/api/switch" },
+  // ISS-05：定时任务同步（摘要 / 开关），桌面端与 WebUI 同源。
+  automation_tasks_summary: { method: "GET", path: "/api/automation/tasks-summary" },
+  automation_sync_enabled: { method: "GET", path: "/api/automation/sync-enabled" },
+  automation_sync_set_enabled: { method: "POST", path: "/api/automation/sync-enabled" },
   list_sessions: { method: "GET", path: "/api/sessions" },
   list_account_sessions: { method: "GET", path: "/api/sessions/account" },
   list_workbuddy_projects: { method: "GET", path: "/api/workbuddy-projects" },

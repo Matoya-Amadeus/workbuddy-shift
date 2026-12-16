@@ -96,6 +96,16 @@ pub fn router(state: SharedState) -> Router {
         )
         .route("/api/switch", post(api_switch))
         .route("/api/switch/progress", get(api_switch_progress))
+        // ISS-05：定时任务摘要与同步开关（对齐桌面命令 automation_tasks_summary /
+        // automation_sync_enabled / automation_sync_set_enabled）。
+        .route(
+            "/api/automation/tasks-summary",
+            get(api_automation_tasks_summary),
+        )
+        .route(
+            "/api/automation/sync-enabled",
+            get(api_automation_sync_enabled).post(api_automation_sync_set_enabled),
+        )
         .route("/api/sessions", get(api_sessions))
         .route("/api/sessions/account", get(api_account_sessions))
         .route("/api/sessions/copy", post(api_copy_sessions))
