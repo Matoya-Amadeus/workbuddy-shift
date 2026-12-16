@@ -322,18 +322,27 @@ export interface EncryptedExportResult {
  * 任务按 `owner_user_id` 绑账号：切号后原账号的任务不再执行，客户端界面却不给任何提示，
  * 因此切号弹窗要用 `count` 主动提醒；`names` 最多 5 条，超出由前端显示「等 N 个」。
  */
+/** 一条定时任务的勾选项（`status`：`ACTIVE` 启用 / `PAUSED` 已暂停）。 */
+export interface AutomationTaskItem {
+  id: string;
+  name: string;
+  status: string;
+}
+
 export interface AutomationTasksSummary {
   count: number;
   names: string[];
   /** 同步开关（默认关闭）：开启后切号会把简单任务复制到目标账号并暂停源任务。 */
   enabled: boolean;
+  /** 当前账号名下未删除的 ACTIVE/PAUSED 任务（切号弹窗勾选用）；旧后端可能不下发。 */
+  tasks?: AutomationTaskItem[];
 }
 
 /** 切号时自动化任务的同步报告；未开启同步或未重启时不出现在结果里。 */
 export interface AutomationSyncReport {
   ok: boolean;
   backup?: string;
-  copied: { id: string; name: string }[];
+  copied: { id: string; name: string; resumed?: boolean }[];
   paused: { id: string; name: string }[];
   skipped: { name: string; reason: string }[];
   error?: string;

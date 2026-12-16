@@ -73,6 +73,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
    * 读不到（未安装 / 老版本 / 无任务）时为 `null`，此时不渲染提示块。
    */
   const [automationTasks, setAutomationTasks] = useState<AutomationTasksSummary | null>(null);
+  /** 勾选要同步的定时任务（ISS-05）：启用任务默认勾选，已暂停默认不勾；空集合 = 本次不同步任何任务。 */
+  const [automationSelected, setAutomationSelected] = useState<Set<string>>(new Set());
   const [progress, setProgress] = useSwitchAccountProgress();
   /** 会话同步：勾选结果（默认值来自后端 defaultChecked）与预览组（结果反馈回显用）。 */
   const [syncSelections, setSyncSelections] = useState<SessionSyncSelection[]>([]);
@@ -154,6 +156,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     setProjectSelectionKey((key) => key + 1);
     setProjectListVersion((version) => version + 1);
     setCurrentUid(null);
+    setAutomationTasks(null);
+    setAutomationSelected(new Set());
     setSyncSelections([]);
     setSyncGroups([]);
     setLinksMeta(null);
@@ -183,16 +187,25 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   useEffect(() => {
     if (!open || !currentUid) {
       setAutomationTasks(null);
+      setAutomationSelected(new Set());
       return;
     }
     let cancelled = false;
     api
       .automationTasksSummary(currentUid)
       .then((summary) => {
-        if (!cancelled) setAutomationTasks(summary.count > 0 ? summary : null);
+        if (cancelled) return;
+        // 只有暂停任务也要显示勾选列表（不能只看 count>0）。
+        setAutomationTasks((summary.tasks?.length ?? 0) > 0 || summary.count > 0 ? summary : null);
+        setAutomationSelected(
+          new Set((summary.tasks ?? []).filter((task) => task.status === "ACTIVE").map((task) => task.id)),
+        );
       })
       .catch(() => {
-        if (!cancelled) setAutomationTasks(null);
+        if (!cancelled) {
+          setAutomationTasks(null);
+          setAutomationSelected(new Set());
+        }
       });
     return () => { cancelled = true; };
   }, [open, currentUid]);
@@ -222,6 +235,9 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
       archiveClaimed: requestedArchive ? true : undefined,
       // 大文件预检确认：确认框勾选后随重试请求传 true（ISS-04）。
       confirmLargeSessions: confirmLarge,
+      // 勾选的定时任务（ISS-05）：开启同步且后端返回了任务清单时始终传（空数组也传）。
+      automationTaskIds:
+        automationTasks?.enabled && automationTasks.tasks ? [...automationSelected] : undefined,
     });
     const items = [...needsConfirmOf(res.sessionCopy), ...needsConfirmOf(res.sessionSync)];
     // 有待确认项：拦下并备好「带 confirm=true 重试」的闭包，等用户在确认框决定。
@@ -378,6 +394,30 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
                     ? ` 等 ${automationTasks.count} 个`
                     : ""}
                 </span>
+                {automationTasks.enabled && (automationTasks.tasks?.length ?? 0) > 0 && (
+                  <div className="mt-2 space-y-1">
+                    <div className="max-h-40 space-y-1 overflow-y-auto rounded-md border border-border/60 p-2">
+                      {automationTasks.tasks!.map((task) => (
+                        <label key={task.id} className="flex cursor-pointer items-center gap-2 text-sm">
+                          <input
+                            type="checkbox"
+                            checked={automationSelected.has(task.id)}
+                            disabled={busy}
+                            onChange={() =>
+                              setAutomationSelected((prev) => toggleSetKey(prev, task.id))
+                            }
+                          />
+                          <span className="min-w-0 break-all">
+                            {task.name}（{task.status === "ACTIVE" ? "启用" : "已暂停"}）
+                          </span>
+                        </label>
+                      ))}
+                    </div>
+                    <div className="text-xs text-muted-foreground">
+                      取消勾选的任务本次不处理；暂停任务也可勾选
+                    </div>
+                  </div>
+                )}
               </AlertDescription>
             </Alert>
           )}

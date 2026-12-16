@@ -219,13 +219,14 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 | 位置 | 一句话理由 |
 | --- | --- |
 | `crates/wb-shift-core/src/modules/session/copy/entry.rs` 的 `#[allow(clippy::too_many_arguments)]`（`session_copy_preview_at`） | 9 个参数是两个对外预览入口的公共输入，且刻意不收 `CopyContext`（预览必须把 `pending` / `rows` / 四个增强开关钉成固定值，交出去就会与执行口径分叉）。四件事在函数上方 doc 的「为什么这里允许 `too_many_arguments`」小节。 |
-| `crates/wb-shift-core/src/modules/switch/execute.rs` 的 `#[allow(clippy::too_many_arguments)]`（`switch_account`） | 7 个参数都是一次切换请求的显式输入，打包成结构体只会让两个宿主各多一层逐字段映射。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/switch/execute.rs` 的 `#[allow(clippy::too_many_arguments)]`（`switch_account`） | 旧对外签名的逐字保留（8 个参数）；ISS-05 起只是转调 `switch_account_with_tasks(..., None)` 的薄包装。四件事在函数上方 doc 的同名小节。 |
+| `crates/wb-shift-core/src/modules/switch/execute.rs` 的 `#[allow(clippy::too_many_arguments)]`（`switch_account_with_tasks`） | ISS-05 加 `automation_task_ids: Option<&[String]>` 后 9 个参数；是一次切换请求的显式输入（含勾选定时任务），两个宿主按字段逐项透传。后续收成 `SwitchRequest` 结构体。四件事在函数上方 doc 的同名小节。 |
 | `crates/wb-shift-core/src/modules/session/copy/plan_execute.rs` 的 `#[allow(clippy::too_many_arguments)]`（`finish_copy_from_body`） | 8 个参数是一次复制写入的显式输入，刻意不收进 `CopyContext`；最贵的错法是把同类型的 `paths`（目标档）与 `source_paths`（来源档）写反——正文会写回源档。生产调用点只 1 处。四件事在函数上方 doc 的同名小节。 |
 | `crates/wb-shift-core/src/modules/rotate/decision.rs` 的 `#[allow(clippy::too_many_arguments)]`（`decide_target`） | 纯策略函数，用例要逐条构造 8 条规则的现场；三个同类型相邻的 `i64` 毫秒阈值（冷却 / 防抖动 / 紧迫度）写反不报编译错。后续加阈值前收成 `RotatePolicy`。四件事在函数上方 doc 的同名小节。 |
 | `crates/wb-shift-core/src/modules/session_groups/sync.rs` 的 `#[allow(clippy::too_many_arguments)]`（`sync_pair`） | 8 个参数就是「显式配对同步」的请求面，Tauri command 与 HTTP handler 各有一份逐字段映射；`source_member_id` / `target_member_id` 写反会把同步方向反过来（覆盖来源会话）。后续只随「多目标」升级一起改。四件事在函数上方 doc 的同名小节。 |
 | `crates/wb-shift-core/src/modules/session/exec/backup.rs` 的 `#[allow(clippy::too_many_arguments)]`（`create_sync_backup`） | 8 个参数与 `SyncBackupManifest` 的字段一一对应（目录三件、正文路径、两个时间戳、基线 ref）；两个相邻 `i64` 时间戳写反会让「这次写入有没有生效」判到另一个时间。后续收成 `ManifestTimes`。四件事在函数上方 doc 的同名小节。 |
 | `src-tauri/src/commands/groups.rs` 的 `#[allow(clippy::too_many_arguments)]`（`sync_session_group_pair`） | 这是 Tauri 命令的参数表本身 = IPC 契约，收 struct 会改变 IPC 形状；5 个 `String` 无类型区分度，靠三处契约脚本与 core 侧 `resolve_pair` 复核兜底。四件事在函数上方 doc 的同名小节。 |
-| `src-tauri/src/commands/switch.rs` 的 `#[allow(clippy::too_many_arguments)]`（`switch_account`） | ISS-04 加的 `confirmLargeSessions` 让参数到 8 个；这是 `SwitchRequest` 的逐字段镜像，收 struct 会改 IPC 形状。最坏错法：`archiveClaimed` 与 `confirmLargeSessions` 两个相邻 `Option<bool>` 写反（前者会多写归档、后者只是多问一次，都不 panic）。后续收成 `SwitchExtras`。四件事在函数上方 doc 的同名小节。 |
+| `src-tauri/src/commands/switch.rs` 的 `#[allow(clippy::too_many_arguments)]`（`switch_account`） | ISS-05 加的 `automationTaskIds` 让参数到 9 个；这是 `SwitchRequest` 的逐字段镜像，收 struct 会改 IPC 形状。最坏错法：`archiveClaimed` 与 `confirmLargeSessions` 两个相邻 `Option<bool>` 写反（前者会多写归档、后者只是多问一次，都不 panic）。后续收成 `SwitchExtras`。四件事在函数上方 doc 的同名小节。 |
 | `src-tauri/src/commands/sessions.rs` 的 `#[allow(clippy::too_many_arguments)]`（`copy_sessions_cross`） | 同上，8 个参数是 `CopySessionsCrossRequest` 的镜像。最坏错法：`migrateSessionIds` 与 `confirmLargeSessions` 写反——迁移会让源账号不再显示该会话（不可逆副作用）。后续收成 `CopyAuxFlags` + `CopySelection`。四件事在函数上方 doc 的同名小节。 |
 | `crates/wb-shift-core/src/modules/credits/tests/qa_brake_support.rs` 的 `#[allow(clippy::too_many_arguments)]`（`qa_run_child_round`） | **仅测试代码**（`cfg(test)` 子进程夹具）：8 个参数是「子进程环境」的全部输入（exe、child_name、home、refresh_url、api_base、account_id 与两个轮次参数），少传一个子进程就会读到真实 home 或真实 URL，正是这类 QA 用例要防的事故；打包成 struct 只会多一层与断言无关的样板。四件事写在函数上方 doc 的同名小节。产线并不过这条 lint（测试目标才过）。 |
 | `scripts/check-structure.mjs` 的 `LEGACY_NAME_EXCEPTIONS`，`session_link/legacy_import/detect.rs` 一条 | 只读识别上一代工具的旧数据目录名、旧会话 id 占位符与旧总摘要前缀，用于兼容转换；不写旧目录。三项 `reason` / `impact` / `plan` 就写在表项里。 |
@@ -243,16 +244,16 @@ companion-core → companion-runtime → companion-desktop → src-tauri（仅�
 > R13 重构轮（p12）按各处注释里已经写好的「后续计划」**真正消掉**了其中 6 处，改用参数
 > 结构体（`storage/sessions.rs` 的 `ScanCtx` + `IdSets`、`codebuddy_ide_session_sync/db_register.rs`
 > 的 `RegisterPair`、`session/copy/db.rs` 的 `CopyRowInput`、`session/sync/preview.rs` 的
-> `PreviewInput` + `Side`，后者一次消掉三处）。对应 6 行已从上表删除，剩余 **10 处 / 10 行**
+> `PreviewInput` + `Side`，后者一次消掉三处）。对应 6 行已从上表删除，剩余 **11 处 / 11 行**
 > （ISS-04 新增 2 处：`switch_account` 与 `copy_sessions_cross` 各多一个 `confirmLargeSessions`，
 > 已按第 9 节四项在函数 doc 里写清并登记本表；另 1 处 `qa_brake_support.rs` 是此前**未登记**的
 > `cfg(test)` 子进程夹具，本轮补齐四项并登记，不是新增 allow），
 > 穷举关系不变：`grep -rn "allow(clippy::too_many_arguments)" crates/ src-tauri/ | wc -l`
-> 应得 10，与本表行数相等（无锚点的朴素 grep 也直接可用——被收掉的那几处文件里，注释改写成
+> 应得 11，与本表行数相等（无锚点的朴素 grep 也直接可用——被收掉的那几处文件里，注释改写成
 > 「clippy 的 `too_many_arguments` 豁免」，不再复述带 `allow(...)` 的字面量，否则朴素 grep
 > 会把历史说明也算成一条例外）。除这 2 处外**没有**新增任何 `allow` 来压新的 clippy 告警。
 
-复核方式（两个数字必须相等，2026-12-10 ISS-04 后实测 **10 / 10**）：
+复核方式（两个数字必须相等，2026-12-17 ISS-05 后实测 **11 / 11**）：
 `grep -rn "allow(clippy::too_many_arguments)" crates/ src-tauri/ | wc -l` 得到的条数，
 与本表里带 `too_many_arguments` 的行数逐条对照，行的粒度是「函数」而不是「文件」。
 `clippy::module_inception` 现存 **0** 处（仅剩的那条不触发的 allow 已删），因此本表**不应**再出现该类目。

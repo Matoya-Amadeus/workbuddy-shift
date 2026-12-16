@@ -16,11 +16,14 @@ use wb_shift_core::modules::{session, switch};
 ///
 /// `confirmLargeSessions` 是大文件预检确认（ISS-04）：缺省 `false`，确认后随重试请求传 `true`。
 ///
+/// `automationTaskIds`（ISS-05）：切号弹窗勾选的定时任务 id 列表；缺省 `null` 保持旧行为
+/// （同步全部启用任务），空数组表示本次不同步任何定时任务。
+///
 /// async + spawn_blocking：切换中关闭/启动 WorkBuddy 会阻塞数十秒，
 /// 若在同步 command（主线程）执行会卡死整个 UI（loading 遮罩无法渲染）。
 ///
 /// **为什么这里允许 `too_many_arguments`**（第 9 节四项）：
-/// 1. **理由**：8 个参数就是 Tauri IPC 的请求面，逐字对应 `SwitchRequest` 的字段；收成 struct 会改变
+/// 1. **理由**：9 个参数就是 Tauri IPC 的请求面，逐字对应 `SwitchRequest` 的字段；收成 struct 会改变
 ///    IPC 形状（`check-command-routes.mjs` 逐条比对命令名/路径/DTO），前端与 WebUI 两条通道要一起改，
 ///    而本轮只做增量参数，不动既有契约。
 /// 2. **影响**：最坏的错法是把 `archive_claimed`（认领后是否补齐归档）与 `confirm_large_sessions`
@@ -41,6 +44,7 @@ pub async fn switch_account(
     sync_selections: Option<Value>,
     archive_claimed: Option<bool>,
     confirm_large_sessions: Option<bool>,
+    automation_task_ids: Option<Vec<String>>,
 ) -> Result<Value, String> {
     if account_id.trim().is_empty() {
         return Err("缺少 accountId".to_string());
@@ -55,6 +59,7 @@ pub async fn switch_account(
     // 缺省即关闭：本次只有一个布尔，宿主不替用户做决定（偏好只影响前端预勾选）。
     let archive_claimed = archive_claimed.unwrap_or(false);
     let confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
+    let automation_task_ids_closure = automation_task_ids.clone();
     // 切换流程会 move 走 app（进度回调），复位要用的句柄先留一份。
     #[cfg(desktop)]
     let rearm_app = app.clone();
@@ -64,7 +69,7 @@ pub async fn switch_account(
     let account_id_closure = account_id.clone();
     let copy_ids_closure = copy_ids.clone();
     let result = tauri::async_runtime::spawn_blocking(move || {
-        switch::switch_account(
+        switch::switch_account_with_tasks(
             Some(&progress),
             &account_id_closure,
             restart,
@@ -73,6 +78,7 @@ pub async fn switch_account(
             &sync_selections,
             Some(archive_claimed),
             confirm_large_sessions,
+            automation_task_ids_closure.as_deref(),
         )
     })
     .await

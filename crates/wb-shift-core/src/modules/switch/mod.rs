@@ -46,7 +46,7 @@ pub const ARCHIVE_WITHOUT_RESTART_MESSAGE: &str =
 mod execute;
 mod plan;
 
-pub use execute::switch_account;
+pub use execute::{switch_account, switch_account_with_tasks};
 pub use plan::{recovery_blocking_detail, recovery_blocks_startup, recovery_report_json};
 
 #[cfg(test)]

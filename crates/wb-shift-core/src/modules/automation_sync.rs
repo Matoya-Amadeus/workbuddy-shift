@@ -116,42 +116,83 @@ fn active_tasks_at(conn: &Connection, uid: &str) -> Vec<ActiveTask> {
     rows.flatten().collect()
 }
 
-/// 切号弹窗用：当前账号的启用任务摘要（只读，不写库）。
+/// 当前账号名下未删除且 ACTIVE/PAUSED 的任务（id, name, status），按创建时间升序。
+fn all_tasks_at(conn: &Connection, uid: &str) -> Vec<(String, String, String)> {
+    if !table_exists(conn, "automations") || !column_exists(conn, "automations", "owner_user_id") {
+        return Vec::new();
+    }
+    let deleted = if column_exists(conn, "automations", "deleted_at") {
+        "AND deleted_at IS NULL"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT id, COALESCE(name, '未命名任务'), COALESCE(status, '') FROM automations \
+         WHERE owner_user_id = ?1 AND status IN ('ACTIVE', 'PAUSED') {deleted} \
+         ORDER BY created_at ASC"
+    );
+    let Ok(mut stmt) = conn.prepare(&sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([uid], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, String>(2)?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    rows.flatten().collect()
+}
+
+/// 切号弹窗用：当前账号的任务摘要（只读，不写库）。
 ///
-/// 返回 `{ count, names: [最多 5 条], enabled }`；`count = 0` 时前端不渲染这一块。
+/// 返回 `{ count, names: [最多 5 条启用任务名], enabled, tasks: [{id, name, status}] }`；
+/// `count` 仍是启用任务数，`tasks` 额外给出暂停任务，供切号弹窗勾选。
 pub fn summary(uid: &str, variant: WbVariant) -> Value {
     let paths = SessionPaths::for_variant(variant);
     let tasks = open_db(&paths.workbuddy_db())
-        .map(|conn| active_tasks_at(&conn, uid))
+        .map(|conn| all_tasks_at(&conn, uid))
         .unwrap_or_default();
-    let names: Vec<String> = tasks.iter().take(5).map(|task| task.name.clone()).collect();
+    let active_names: Vec<String> = tasks
+        .iter()
+        .filter(|(_, _, status)| status == "ACTIVE")
+        .map(|(_, name, _)| name.clone())
+        .collect();
+    let task_list: Vec<Value> = tasks
+        .iter()
+        .map(|(id, name, status)| json!({"id": id, "name": name, "status": status}))
+        .collect();
     json!({
-        "count": tasks.len(),
-        "names": names,
+        "count": active_names.len(),
+        "names": active_names.iter().take(5).cloned().collect::<Vec<_>>(),
         "enabled": is_enabled(&paths),
+        "tasks": task_list,
     })
 }
 
-/// 切号弹窗用（自动判定档位）：当前登录账号在两个档位里各自的启用任务数，
-/// 取有任务的那个档位；都没有则返回 0（前端据此不渲染提示块）。
+/// 切号弹窗用（自动判定档位）：查当前登录账号在两个档位里各自的任务，
+/// 取 `tasks` 非空的档位（只看 `count>0` 会让「只有暂停任务」的账号看不到勾选列表）；
+/// 两档都没有任务则统一返回空结果。
 ///
 /// 为什么要自动判档：前端手上的 `variant` 是**目标账号**的档位，而任务属于**源账号**
 /// （当前登录），两者可能不同档；让 core 按 uid 去两个库各查一次最省事也最准。
 pub fn summary_any(uid: &str) -> Value {
+    let empty = || json!({ "count": 0, "names": [], "enabled": false, "tasks": [] });
     if uid.trim().is_empty() {
-        return json!({ "count": 0, "names": [], "enabled": false });
+        return empty();
     }
-    let mut fallback: Option<Value> = None;
     for variant in [WbVariant::Cn, WbVariant::Ai] {
         let value = summary(uid, variant);
-        if value["count"].as_u64().unwrap_or(0) > 0 {
+        if value["tasks"]
+            .as_array()
+            .is_some_and(|tasks| !tasks.is_empty())
+        {
             return value;
         }
-        if fallback.is_none() {
-            fallback = Some(value);
-        }
     }
-    fallback.unwrap_or_else(|| json!({ "count": 0, "names": [], "enabled": false }))
+    empty()
 }
 
 /// 同步结果（`SwitchResult.automationSync`）。
@@ -1320,5 +1361,49 @@ mod tests {
         assert_eq!(skipped[1]["name"], "b1");
         assert_eq!(skipped[0]["reason"], "任务不存在或不属于当前账号");
         assert_eq!(skipped[1]["reason"], "任务不存在或不属于当前账号");
+    }
+
+    /// 只有 PAUSED 任务时 `summary_any` 仍要返回 `tasks`（否则弹窗看不到暂停任务）。
+    #[tokio::test]
+    async fn summary_any_returns_tasks_when_only_paused() {
+        let _env = crate::modules::TEST_ENV_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!(
+            "wb_shift_automation_summary_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let previous = std::env::var_os(crate::modules::config::HOME_ENV_VAR);
+        std::env::set_var(crate::modules::config::HOME_ENV_VAR, &root);
+        let paths = SessionPaths::for_variant(WbVariant::Cn);
+        let db = paths.workbuddy_db();
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE automations (id TEXT, owner_user_id TEXT, name TEXT, status TEXT, created_at INTEGER, deleted_at INTEGER);
+                 INSERT INTO automations VALUES ('p1', 'uid-paused', '暂停任务', 'PAUSED', 1, NULL);",
+            )
+            .unwrap();
+        }
+        let value = summary_any("uid-paused");
+        assert_eq!(value["count"], 0, "{value}");
+        assert!(value["names"].as_array().unwrap().is_empty(), "{value}");
+        let tasks = value["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 1, "{value}");
+        assert_eq!(tasks[0]["id"], "p1");
+        assert_eq!(tasks[0]["name"], "暂停任务");
+        assert_eq!(tasks[0]["status"], "PAUSED");
+        assert_eq!(value["enabled"], false);
+
+        let empty = summary_any("uid-nobody");
+        assert!(empty["tasks"].as_array().unwrap().is_empty(), "{empty}");
+        assert_eq!(empty["enabled"], false);
+        assert!(summary_any("  ")["tasks"].as_array().unwrap().is_empty());
+
+        match previous {
+            Some(v) => std::env::set_var(crate::modules::config::HOME_ENV_VAR, v),
+            None => std::env::remove_var(crate::modules::config::HOME_ENV_VAR),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

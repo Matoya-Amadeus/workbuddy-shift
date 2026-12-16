@@ -120,16 +120,12 @@ pub(crate) fn pending_writes_hint() -> &'static str {
 ///
 /// # 为什么这里允许 `too_many_arguments`（AGENTS 第 9 节四项）
 ///
-/// 1. **理由**：这 7 个参数都是「一次切换请求」的显式输入（进度回调、账号 id、restart、
-///    share_sessions、复制选择、同步选择、补归档开关），彼此没有可省略的默认组合；
-///    打包成结构体只会让两个宿主（Tauri command 与 axum DTO）各多一层「请求体 → 结构体」
-///    的映射，而这两个宿主本来就按字段逐项透传。
+/// 1. **理由**：这 8 个参数是旧 `switch_account` 对外签名的逐字保留（ISS-05 起它只是转调
+///    `switch_account_with_tasks(..., None)` 的薄包装，避免大量旧测试/调用点改动）。
 /// 2. **影响**：仅限本 crate 内的调用点（两个宿主 + 本模块测试）。没有序列化格式、没有
 ///    持久化字段、没有外部 ABI；加错参数会立刻是编译错误，不会静默漂移。
-/// 3. **后续计划**：参数继续增长（例如再加批量选项）时，改为 `SwitchRequest` 结构体，
-///    两个宿主按字段填充，本函数只收一份。
-/// 4. **登记位置**：本注释；`docs/ARCHITECTURE.md` 的切换流程小节无需新增条目
-///    （不是跨模块契约）。
+/// 3. **后续计划**：旧签名调用点全部迁到 `switch_account_with_tasks` 后删除本包装。
+/// 4. **登记位置**：本注释；`AGENTS.md` 第 9 节例外索引表。
 #[allow(clippy::too_many_arguments)]
 pub fn switch_account(
     progress_fn: Option<&ProgressFn>,
@@ -140,6 +136,43 @@ pub fn switch_account(
     sync_selections: &[SyncSelection],
     archive_claimed: Option<bool>,
     confirm_large_sessions: bool,
+) -> Result<Value, String> {
+    switch_account_with_tasks(
+        progress_fn,
+        account_id,
+        restart,
+        share_sessions,
+        copy_session_ids,
+        sync_selections,
+        archive_claimed,
+        confirm_large_sessions,
+        None,
+    )
+}
+
+/// [`switch_account`] 的带「勾选定时任务」版本（ISS-05）：`automation_task_ids = None`
+/// 与旧行为完全一致（同步全部启用任务）；`Some(ids)` 只同步勾选任务（可含暂停任务；
+/// 空数组 = 本次不同步任何定时任务，`automationSync` 不出现）。
+///
+/// # 为什么这里允许 `too_many_arguments`（AGENTS 第 9 节四项）
+///
+/// 1. **理由**：9 个参数就是一次切换请求的全部显式输入；`switch_account` 是保留旧签名的
+///    薄包装（转调本函数 `None`），两个宿主（Tauri command 与 axum DTO）按字段逐项透传。
+/// 2. **影响**：仅限本 crate 内的调用点（两个宿主 + 本模块测试）；没有序列化/持久化字段，
+///    加错参数是编译错误，不会静默漂移。
+/// 3. **后续计划**：参数继续增长时收成 `SwitchRequest` 结构体，两个宿主按字段填充。
+/// 4. **登记位置**：本注释；`AGENTS.md` 第 9 节例外索引表。
+#[allow(clippy::too_many_arguments)]
+pub fn switch_account_with_tasks(
+    progress_fn: Option<&ProgressFn>,
+    account_id: &str,
+    restart: bool,
+    share_sessions: bool,
+    copy_session_ids: &[String],
+    sync_selections: &[SyncSelection],
+    archive_claimed: Option<bool>,
+    confirm_large_sessions: bool,
+    automation_task_ids: Option<&[String]>,
 ) -> Result<Value, String> {
     // 切号会关/开客户端并改账号库：离开作用域时清掉会话列表短缓存（A5）。
     let _invalidate = crate::modules::session::ListCacheInvalidator::new();
@@ -387,11 +420,21 @@ pub fn switch_account(
 
     // 自动化定时任务（R5-11）：只在客户端已关闭（restart）且用户开启同步时执行。
     // 失败不阻断认证切换——与会话复制同口径，结论进报告让用户自己判断。
+    // 勾选集合为空 = 本次不同步任何定时任务（不写报告字段）。
     let automation_report = if restart
         && automation_sync::is_enabled(&crate::modules::session::SessionPaths::for_variant(variant))
     {
-        progress("正在同步自动化任务…");
-        Some(automation_sync::sync(&source_uid, &target_uid, variant))
+        if matches!(automation_task_ids, Some(ids) if ids.is_empty()) {
+            None
+        } else {
+            progress("正在同步自动化任务…");
+            Some(automation_sync::sync_selected(
+                &source_uid,
+                &target_uid,
+                variant,
+                automation_task_ids,
+            ))
+        }
     } else {
         None
     };

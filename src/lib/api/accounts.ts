@@ -182,6 +182,11 @@ export function switchAccount(args: {
   archiveClaimed?: boolean;
   /** 大文件预检确认（ISS-04）：确认框勾选后随重试请求传 true。 */
   confirmLargeSessions?: boolean;
+  /**
+   * 勾选要同步的定时任务 id（ISS-05）：不传 = 旧行为（同步全部启用任务）；
+   * 空数组 = 本次不同步任何定时任务。
+   */
+  automationTaskIds?: string[];
 }): Promise<SwitchResult> {
   return call("switch_account", args as unknown as Record<string, unknown>);
 }

@@ -335,7 +335,7 @@ pub(crate) async fn api_switch(
     let result = tokio::task::spawn_blocking(move || {
         // 守卫必须在任务内部：只有切换真正结束（或 panic 展开）才清运行标记。
         let _run_guard = task_state.run_guard();
-        switch::switch_account(
+        switch::switch_account_with_tasks(
             Some(&progress),
             &request.account_id,
             request.restart,
@@ -344,6 +344,7 @@ pub(crate) async fn api_switch(
             &sync_selections,
             request.archive_claimed,
             request.confirm_large_sessions,
+            request.automation_task_ids.as_deref(),
         )
     })
     .await;

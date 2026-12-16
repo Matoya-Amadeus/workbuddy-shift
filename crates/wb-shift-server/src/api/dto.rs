@@ -41,6 +41,10 @@ pub(crate) struct SwitchRequest {
     /// 与 Tauri command 的 `confirmLargeSessions` 同名同义；core 入口与 `CopyOptions` 透传同一口径。
     #[serde(default)]
     pub(crate) confirm_large_sessions: bool,
+    /// 切号弹窗勾选的定时任务 id（ISS-05）：缺省 `None` = 旧行为（同步全部启用任务），
+    /// 空数组 = 本次不同步任何定时任务。
+    #[serde(default)]
+    pub(crate) automation_task_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -69,6 +73,7 @@ impl Default for SwitchRequest {
             archive_claimed: None,
             // 缺省不确认：大文件必须先在确认框勾选继续，不能作为默认行为。
             confirm_large_sessions: false,
+            automation_task_ids: None,
         }
     }
 }
