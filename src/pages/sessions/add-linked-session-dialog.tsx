@@ -154,8 +154,11 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
   const requestId = useRef(0);
   /** 复制请求代号。关窗换代后，晚到的结果不得再关闭或改写当前这次弹窗。 */
   const copyRequestId = useRef(0);
-  // 账号库就是本机 WorkBuddy 账号，国内版 / 国际版都可以作为来源或目标。
-  const workbuddyAccounts = accounts;
+  // WorkBuddy 国际版暂不支持会话复制（ISS-04）：国际版账号不出现在来源/目标候选中。
+  const hasWorkbuddyAiAccount = client === "workbuddy" && accounts.some((account) => accountVariant(account) === "ai");
+  const workbuddyAccounts = client === "workbuddy"
+    ? accounts.filter((account) => accountVariant(account) !== "ai")
+    : accounts;
   const sourceAccount = workbuddyAccounts.find((account) => account.id === sourceAccountId) ?? null;
   // 单选/旧流程沿用「第一个勾选目标」作为预览与插件接口的入参；多选时它只是展示用途。
   const targetAccountId = targetAccountIds[0] ?? "";
@@ -165,8 +168,9 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
   const multiTargetCapable = kind === "workbuddy";
   /** 多选目标时迁移禁用：迁移会把会话从来源移除，多目标语义不成立。 */
   const migrateLockedReason = migrateDisabledReason(targetAccountIds.length);
-  // 目标候选：排除来源账号；CodeBuddy IDE 下再按当前档位收窄（跨档登记会建到另一个档位的组里，
-  // 用户在刚刷新的列表里将看不到这个组）。其余客户端不按档位过滤——跨档复制是有意支持的能力。
+  // 目标候选：排除来源账号；WorkBuddy 排除国际版账号；CodeBuddy IDE 下再按当前档位收窄
+  // （跨档登记会建到另一个档位的组里，用户在刚刷新的列表里将看不到这个组）。其余客户端
+  // 不按档位过滤。WorkBuddy 的过滤在 linkedSessionTargetOptions 内统一处理。
   const targetOptions = linkedSessionTargetOptions(workbuddyAccounts, {
     client,
     sourceAccountId,
@@ -608,6 +612,9 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
             <SelectContent>{workbuddyAccounts.map((account) => <SelectItem key={account.id} value={account.id} className="text-xs">{displayName(account)} · {variantLabel(accountVariant(account))}</SelectItem>)}</SelectContent>
           </Select>
           {workbuddyAccounts.length === 0 && <p className="text-xs text-muted-foreground">账号库里还没有{clientAccountLabel}。</p>}
+          {hasWorkbuddyAiAccount && (
+            <p className="text-xs text-muted-foreground">WorkBuddy 国际版暂不支持会话复制，国际版账号不会出现在候选中。</p>
+          )}
         </div>
         <div className="min-w-0 space-y-1.5"><p className="text-xs font-medium">来源会话</p>
           {!sourceAccountId

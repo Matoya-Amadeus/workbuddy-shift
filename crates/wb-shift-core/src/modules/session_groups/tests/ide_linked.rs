@@ -73,6 +73,37 @@ fn ide_copy_rejects_target_account_of_the_other_flavor() {
 }
 
 #[test]
+fn workbuddy_rejects_international_target_and_filters_candidates() {
+    // ISS-04（issue #116）：WorkBuddy 国际版暂不支持会话复制/关联同步。
+    let ai_target = json!({ "id": "acc-ai", "uid": "uid-ai", "variant": "ai" });
+    let error =
+        validate_target_compatibility(SessionClient::Workbuddy, None, &ai_target).unwrap_err();
+    assert!(error.contains("WorkBuddy 国际版暂不支持会话复制"), "{error}");
+
+    let cn_target = json!({ "id": "acc-cn", "uid": "uid-cn", "variant": "cn" });
+    assert!(
+        validate_target_compatibility(SessionClient::Workbuddy, None, &cn_target).is_ok(),
+        "国内版目标必须放行"
+    );
+
+    // `compatible_accounts`（关联组 detail 的 addTargets 来源）必须把国际版账号过滤掉。
+    let group = LinkGroup {
+        id: "g-iss04".to_string(),
+        variant: WbVariant::Cn,
+        created_at: 0,
+        members: Vec::new(),
+        pair_bases: Vec::new(),
+    };
+    let accounts = vec![
+        json!({ "id": "acc-cn", "uid": "uid-cn", "variant": "cn", "nickname": "CN" }),
+        json!({ "id": "acc-ai", "uid": "uid-ai", "variant": "ai", "nickname": "AI" }),
+    ];
+    let targets = compatible_accounts(SessionClient::Workbuddy, None, &group, &accounts);
+    assert_eq!(targets.len(), 1, "{targets:?}");
+    assert_eq!(targets[0]["uid"], "uid-cn");
+}
+
+#[test]
 fn copy_linked_sessions_only_refuses_workbuddy() {
     // 「暂不支持新增关联会话」这句话只能出现在 WorkBuddy 上：其余三个客户端都必须进入
     // 参数校验（空勾选 / 缺档位），而不是在入口处被一刀切掉。

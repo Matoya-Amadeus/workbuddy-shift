@@ -785,7 +785,15 @@ pub(super) fn validate_target_compatibility(
     target: &Value,
 ) -> Result<(), String> {
     match client {
-        SessionClient::Workbuddy => Ok(()),
+        SessionClient::Workbuddy => {
+            // ISS-04（issue #116）：WorkBuddy 国际版暂不支持会话复制/关联同步，目标侧不得
+            // 选择国际版账号；`compatible_accounts` 会据此把 AI 账号从候选里过滤掉。
+            if account::variant_of(target) == WbVariant::Ai {
+                Err("WorkBuddy 国际版暂不支持会话复制".to_string())
+            } else {
+                Ok(())
+            }
+        }
         SessionClient::CodebuddyIde => {
             let expected = scope.ok_or_else(|| "CodeBuddy IDE 缺少档位".to_string())?;
             if account::variant_of(target) != expected {

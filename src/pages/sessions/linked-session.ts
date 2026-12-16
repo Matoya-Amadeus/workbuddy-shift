@@ -59,17 +59,19 @@ export function linkedSessionEditorLabel(client: SessionGroupClient): string {
 }
 
 /**
- * 该客户端下「来源账号」是否还需要档位过滤。
+ * 该客户端下「来源账号」候选是否再做档位收窄。
  *
  * 只有 CodeBuddy IDE 需要：两个 IDE 共用一棵会话树，但关联组按档位隔离，跨档登记会让新组
- * 在刚打开的列表里看不见。WorkBuddy 的跨档复制是有意支持的能力，插件侧存储与地区无关。
+ * 在刚打开的列表里看不见。WorkBuddy 不再支持跨档：国际版暂不支持会话复制，AI 账号在
+ * {@link linkedSessionTargetOptions} 里被直接排除；插件侧存储与地区无关。
  */
 export function linkedSessionScopesTargets(client: SessionGroupClient): boolean {
   return client === "codebuddyIde";
 }
 
 /**
- * 目标账号候选：排除来源账号；CodeBuddy IDE 下再按档位过滤（其余客户端不按档位收窄）。
+ * 目标账号候选：排除来源账号；WorkBuddy 排除国际版账号（ISS-04：国际版暂不支持会话复制）；
+ * CodeBuddy IDE 下再按档位过滤（其余客户端不按档位收窄）。
  *
  * 顺序沿用账号库顺序（最近使用优先由账号库自身维护），不做二次排序。
  */
@@ -85,6 +87,8 @@ export function linkedSessionTargetOptions(
   const { client, sourceAccountId, variantScope } = options;
   return accounts.filter((account) => {
     if (account.id === sourceAccountId) return false;
+    // WorkBuddy 国际版暂不支持会话复制：国际版账号不出现在候选里（后端同样会拒绝）。
+    if (client === "workbuddy" && accountVariant(account) === "ai") return false;
     if (!linkedSessionScopesTargets(client)) return true;
     if (!variantScope) return true;
     return accountVariant(account) === variantScope;
@@ -104,6 +108,9 @@ export function linkedSessionTargetHint(options: {
 }): string | null {
   const { client, sourceAccountId, targetCount, variantScope } = options;
   if (!sourceAccountId || targetCount > 0) return null;
+  if (client === "workbuddy") {
+    return "没有可用的 WorkBuddy 目标账号：WorkBuddy 国际版暂不支持会话复制，国际版账号不在候选中。";
+  }
   if (linkedSessionScopesTargets(client) && variantScope) {
     return `账号库里没有另一个${variantLabel(variantScope)}账号可以作为目标。`;
   }

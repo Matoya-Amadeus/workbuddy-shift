@@ -64,13 +64,13 @@ describe("目标账号候选", () => {
     ).toEqual(["b"]);
   });
 
-  it("WorkBuddy 跨档复制是能力：不按档位收窄", () => {
+  it("WorkBuddy 国际版账号不在目标候选中（ISS-04）；插件侧仍不按档位收窄", () => {
     const accounts = [account("cn-1", "cn"), account("ai-1", "ai")];
     expect(
       linkedSessionTargetOptions(accounts, { client: "workbuddy", sourceAccountId: "cn-1", variantScope: "cn" }).map(
         (item) => item.id,
       ),
-    ).toEqual(["ai-1"]);
+    ).toEqual([]);
     // 插件侧存储与地区无关，同样不按档位收窄。
     expect(
       linkedSessionTargetOptions(accounts, { client: "vscodeExt", sourceAccountId: "cn-1", variantScope: "cn" }).map(
@@ -110,10 +110,11 @@ describe("失败与空态文案", () => {
     ).toBeNull();
     expect(linkedSessionTargetHint({ client: "workbuddy", sourceAccountId: "a", targetCount: 1 })).toBeNull();
 
-    // 通用原因：账号库里只有这一个账号。
-    expect(linkedSessionTargetHint({ client: "workbuddy", sourceAccountId: "a", targetCount: 0 })).toContain(
-      "没有另一个账号",
-    );
+    // WorkBuddy 无可用目标：必须说明国际版不在候选中（ISS-04），不能只说「没有另一个账号」。
+    const workbuddyHint = linkedSessionTargetHint({ client: "workbuddy", sourceAccountId: "a", targetCount: 0 });
+    expect(workbuddyHint).toContain("WorkBuddy 国际版暂不支持会话复制");
+    expect(workbuddyHint).toContain("没有可用的 WorkBuddy 目标账号");
+    // 通用原因（非 WorkBuddy）：账号库里只有这一个账号。
     // IDE 版必须说清是「没有另一个同档位账号」——否则用户会以为账号库丢了账号。
     const ideHint = linkedSessionTargetHint({
       client: "codebuddyIde",
