@@ -326,17 +326,40 @@ fn backup_db(conn: &Connection, store_root: &Path) -> Result<PathBuf, String> {
 /// 调用方只在 `restart = true`（客户端已关闭）且设置开启时调用。返回报告，**不抛错**
 /// 也不阻断认证切换：失败时 `ok=false` + `error`，与会话复制「失败进报告」的口径一致。
 pub fn sync(source_uid: &str, target_uid: &str, variant: WbVariant) -> Value {
+    sync_selected(source_uid, target_uid, variant, None)
+}
+
+/// [`sync`] 的带勾选集合版本：`selected = None` 保持旧行为（全部 ACTIVE）；
+/// `Some(ids)` 只处理指定任务（可含 PAUSED，按传入顺序去重；空数组 = 本次不处理任何任务）。
+pub fn sync_selected(
+    source_uid: &str,
+    target_uid: &str,
+    variant: WbVariant,
+    selected: Option<&[String]>,
+) -> Value {
     let paths = SessionPaths::for_variant(variant);
-    sync_at(
+    sync_at_selected(
         &paths.store_root,
         &paths.workbuddy_db(),
         source_uid,
         target_uid,
+        selected,
     )
 }
 
-/// [`sync`] 的可注入实现（单测用临时库，不触碰真实 `~/.workbuddy`）。
+/// [`sync_selected`] 的可注入实现（单测用临时库，不触碰真实 `~/.workbuddy`）。
 pub fn sync_at(store_root: &Path, db: &Path, source_uid: &str, target_uid: &str) -> Value {
+    sync_at_selected(store_root, db, source_uid, target_uid, None)
+}
+
+/// [`sync_at`] 的带勾选集合版本。
+pub fn sync_at_selected(
+    store_root: &Path,
+    db: &Path,
+    source_uid: &str,
+    target_uid: &str,
+    selected: Option<&[String]>,
+) -> Value {
     if source_uid.trim().is_empty() || target_uid.trim().is_empty() {
         return report(
             false,
@@ -349,6 +372,10 @@ pub fn sync_at(store_root: &Path, db: &Path, source_uid: &str, target_uid: &str)
     }
     if source_uid == target_uid {
         return report(false, None, Vec::new(), Vec::new(), Vec::new(), None);
+    }
+    if matches!(selected, Some(ids) if ids.is_empty()) {
+        // 空勾选集合 = 本次不处理任何任务（不读库、不备份、不写库）。
+        return report(true, None, Vec::new(), Vec::new(), Vec::new(), None);
     }
     let Some(mut conn) = open_db(db) else {
         return report(
@@ -370,9 +397,43 @@ pub fn sync_at(store_root: &Path, db: &Path, source_uid: &str, target_uid: &str)
             Some("当前 WorkBuddy 版本不支持自动化同步（缺少 automations 表）".to_string()),
         );
     }
-    let tasks = active_tasks_at(&conn, source_uid);
-    if tasks.is_empty() {
-        return report(true, None, Vec::new(), Vec::new(), Vec::new(), None);
+    // 待处理任务按调用顺序排列；勾选中找不到的 id 直接记跳过，不打断其它任务。
+    let mut plan: Vec<PlanEntry> = Vec::new();
+    match selected {
+        None => {
+            for task in active_tasks_at(&conn, source_uid) {
+                plan.push(PlanEntry::Task(SelectedTask {
+                    id: task.id,
+                    name: task.name,
+                    status: "ACTIVE".to_string(),
+                }));
+            }
+        }
+        Some(ids) => {
+            let mut seen = std::collections::HashSet::new();
+            for id in ids {
+                if !seen.insert(id.as_str()) {
+                    continue;
+                }
+                match selected_task_at(&conn, source_uid, id) {
+                    Some(task) => plan.push(PlanEntry::Task(task)),
+                    None => plan.push(PlanEntry::Missing(json!({
+                        "name": id,
+                        "reason": "任务不存在或不属于当前账号"
+                    }))),
+                }
+            }
+        }
+    }
+    if !plan.iter().any(|entry| matches!(entry, PlanEntry::Task(_))) {
+        let skipped: Vec<Value> = plan
+            .into_iter()
+            .filter_map(|entry| match entry {
+                PlanEntry::Missing(item) => Some(item),
+                PlanEntry::Task(_) => None,
+            })
+            .collect();
+        return report(true, None, Vec::new(), Vec::new(), skipped, None);
     }
     // 备份先于任何写入：备份不可信就零写入。
     let backup = match backup_db(&conn, store_root) {
@@ -400,7 +461,14 @@ pub fn sync_at(store_root: &Path, db: &Path, source_uid: &str, target_uid: &str)
             )
         }
     };
-    for task in &tasks {
+    for slot in &plan {
+        let task = match slot {
+            PlanEntry::Missing(item) => {
+                skipped.push(item.clone());
+                continue;
+            }
+            PlanEntry::Task(task) => task,
+        };
         let Some(row) = read_row(&tx, &task.id) else {
             skipped.push(json!({"name": task.name, "reason": "任务已不存在"}));
             continue;
@@ -422,21 +490,50 @@ pub fn sync_at(store_root: &Path, db: &Path, source_uid: &str, target_uid: &str)
                 continue;
             }
         }
-        // 目标账号同名任务（未删除）不重复创建。
-        let duplicate: bool = tx
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM automations WHERE owner_user_id = ?1 AND name = ?2 AND deleted_at IS NULL)",
-                rusqlite::params![target_uid, task.name],
-                |row| row.get::<_, i64>(0),
-            )
-            .map(|flag| flag == 1)
-            .unwrap_or(false);
-        if duplicate {
-            skipped.push(json!({"name": task.name, "reason": "目标账号已有同名任务"}));
+        let duplicate = target_same_name_state(&tx, target_uid, &task.name);
+        if task.status == "PAUSED" {
+            // 暂停任务按暂停状态复制；目标只要已有同名（任意状态）就不动。
+            if duplicate.exists {
+                skipped.push(json!({"name": task.name, "reason": "目标账号已有同名任务"}));
+                continue;
+            }
+            match insert_copy(&tx, &row, &targets, target_uid, now, "PAUSED") {
+                Ok(new_id) => copied.push(json!({"id": new_id, "name": task.name})),
+                Err(error) => {
+                    drop(tx);
+                    return report(
+                        false,
+                        Some(backup_text),
+                        Vec::new(),
+                        Vec::new(),
+                        skipped,
+                        Some(error),
+                    );
+                }
+            }
             continue;
         }
-        match insert_copy(&tx, &row, &targets, target_uid, now) {
-            Ok(new_id) => copied.push(json!({"id": new_id, "name": task.name})),
+        // 源任务 ACTIVE。
+        if duplicate.has_active {
+            skipped.push(json!({"name": task.name, "reason": "目标账号已有同名启用任务"}));
+            continue;
+        }
+        let copy_result = if let Some(target_id) = duplicate.paused_id.as_deref() {
+            // 目标有同名暂停任务 → 复用该行（恢复启用并覆盖配置），解决往返切号全跳过。
+            resume_existing(&tx, &row, &targets, target_id, target_uid, now)
+                .map(|()| (target_id.to_string(), true))
+        } else {
+            insert_copy(&tx, &row, &targets, target_uid, now, "ACTIVE")
+                .map(|new_id| (new_id, false))
+        };
+        match copy_result {
+            Ok((target_id, resumed)) => {
+                let mut item = json!({"id": target_id, "name": task.name});
+                if resumed {
+                    item["resumed"] = json!(true);
+                }
+                copied.push(item);
+            }
             Err(error) => {
                 // 单条失败整批回滚：宁可一条都不复制，也不要半个批次。
                 drop(tx);
@@ -473,6 +570,118 @@ pub fn sync_at(store_root: &Path, db: &Path, source_uid: &str, target_uid: &str)
     report(true, Some(backup_text), copied, paused, skipped, None)
 }
 
+/// 勾选集合里的一条任务（`status` 取源任务当前状态：ACTIVE / PAUSED）。
+struct SelectedTask {
+    id: String,
+    name: String,
+    status: String,
+}
+
+/// 同步计划的一项：要处理的任务，或勾选里查不到的 id（按顺序并入 skipped 报告）。
+enum PlanEntry {
+    Task(SelectedTask),
+    Missing(Value),
+}
+
+/// 按 id 取源账号名下未删除且 ACTIVE/PAUSED 的任务；不属于源账号或不存在返回 `None`。
+fn selected_task_at(conn: &Connection, source_uid: &str, id: &str) -> Option<SelectedTask> {
+    conn.query_row(
+        "SELECT id, COALESCE(name, '未命名任务'), status FROM automations \
+         WHERE id = ?1 AND owner_user_id = ?2 AND deleted_at IS NULL \
+         AND status IN ('ACTIVE', 'PAUSED')",
+        rusqlite::params![id, source_uid],
+        |row| {
+            Ok(SelectedTask {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                status: row.get(2)?,
+            })
+        },
+    )
+    .ok()
+}
+
+/// 目标账号下同名未删除任务的状态分布。
+struct SameNameState {
+    exists: bool,
+    has_active: bool,
+    paused_id: Option<String>,
+}
+
+fn target_same_name_state(conn: &Connection, target_uid: &str, name: &str) -> SameNameState {
+    let mut state = SameNameState {
+        exists: false,
+        has_active: false,
+        paused_id: None,
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT id, status FROM automations WHERE owner_user_id = ?1 AND name = ?2 \
+         AND deleted_at IS NULL ORDER BY created_at ASC",
+    ) else {
+        return state;
+    };
+    let Ok(rows) = stmt.query_map(rusqlite::params![target_uid, name], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+    }) else {
+        return state;
+    };
+    for (id, status) in rows.flatten() {
+        state.exists = true;
+        if status.as_deref() == Some("ACTIVE") {
+            state.has_active = true;
+        } else if status.as_deref() == Some("PAUSED") && state.paused_id.is_none() {
+            state.paused_id = Some(id);
+        }
+    }
+    state
+}
+
+/// 复用目标账号已有的同名暂停任务：按 [`COPY_COLUMNS`] 覆盖配置并恢复 ACTIVE。
+fn resume_existing(
+    tx: &rusqlite::Transaction<'_>,
+    source_row: &[(String, rusqlite::types::Value)],
+    target_columns: &[String],
+    target_id: &str,
+    target_uid: &str,
+    now: i64,
+) -> Result<(), String> {
+    let mut sets: Vec<String> = Vec::new();
+    let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+    for column in target_columns {
+        if RESET_COLUMNS.contains(&column.as_str()) || !COPY_COLUMNS.contains(&column.as_str()) {
+            continue;
+        }
+        let Some((_, value)) = source_row.iter().find(|(name, _)| name == column) else {
+            continue;
+        };
+        sets.push(format!("{column} = ?"));
+        vals.push(value.clone());
+    }
+    for (column, value) in [
+        ("status", rusqlite::types::Value::Text("ACTIVE".to_string())),
+        ("next_run_at", rusqlite::types::Value::Null),
+        ("last_run_at", rusqlite::types::Value::Null),
+        ("updated_at", rusqlite::types::Value::Integer(now)),
+    ] {
+        if target_columns.iter().any(|name| name == column) {
+            sets.push(format!("{column} = ?"));
+            vals.push(value);
+        }
+    }
+    let sql = format!(
+        "UPDATE automations SET {} WHERE id = ? AND owner_user_id = ?",
+        sets.join(", ")
+    );
+    let mut params: Vec<&rusqlite::types::Value> = vals.iter().collect();
+    let id_value = rusqlite::types::Value::Text(target_id.to_string());
+    let uid_value = rusqlite::types::Value::Text(target_uid.to_string());
+    params.push(&id_value);
+    params.push(&uid_value);
+    tx.execute(&sql, rusqlite::params_from_iter(params))
+        .map(|_| ())
+        .map_err(|error| format!("自动化任务复用失败：{error}"))
+}
+
 fn column_names(conn: &Connection, table: &str) -> Vec<String> {
     let Ok(stmt) = conn.prepare(&format!("SELECT * FROM {table} LIMIT 0")) else {
         return Vec::new();
@@ -490,6 +699,7 @@ fn insert_copy(
     target_columns: &[String],
     target_uid: &str,
     now: i64,
+    status: &str,
 ) -> Result<String, String> {
     let new_id = uuid::Uuid::new_v4().to_string();
     let mut cols: Vec<String> = Vec::new();
@@ -528,7 +738,7 @@ fn insert_copy(
         "owner_source",
         rusqlite::types::Value::Text("created".to_string()),
     );
-    push("status", rusqlite::types::Value::Text("ACTIVE".to_string()));
+    push("status", rusqlite::types::Value::Text(status.to_string()));
     // next_run_at 写 NULL：客户端按 rrule 自行重算（受控实验见模块文档）。
     push("next_run_at", rusqlite::types::Value::Null);
     push("last_run_at", rusqlite::types::Value::Null);
@@ -725,6 +935,19 @@ mod tests {
             let conn = Connection::open(self.db()).unwrap();
             let mut stmt = conn
                 .prepare("SELECT name FROM automations WHERE owner_user_id = ?1 ORDER BY name")
+                .unwrap();
+            stmt.query_map([uid], |row| row.get(0))
+                .unwrap()
+                .flatten()
+                .collect()
+        }
+
+        fn ids_of(&self, uid: &str) -> Vec<String> {
+            let conn = Connection::open(self.db()).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id FROM automations WHERE owner_user_id = ?1 ORDER BY created_at, id",
+                )
                 .unwrap();
             stmt.query_map([uid], |row| row.get(0))
                 .unwrap()
@@ -996,5 +1219,106 @@ mod tests {
             .collect();
         assert_eq!(reasons.len(), 2, "{report}");
         assert!(reasons.iter().all(|r| r.contains("一次性")), "{report}");
+    }
+
+    /// A(3 ACTIVE) → B(空)：B 3 ACTIVE、A 3 PAUSED；再用 B 的 3 个 id 同步回 A：
+    /// A 的 3 个同名暂停任务被复用恢复 ACTIVE，B 的 3 个变 PAUSED，不新增副本。
+    #[test]
+    fn round_trip_restores_paused_same_name() {
+        let env = Env::new("roundtrip");
+        env.add("a1", "uid-a", "任务一", "ACTIVE");
+        env.add("a2", "uid-a", "任务二", "ACTIVE");
+        env.add("a3", "uid-a", "任务三", "ACTIVE");
+
+        let first = sync_at(&env.root, &env.db(), "uid-a", "uid-b");
+        assert_eq!(first["ok"], true, "{first}");
+        assert_eq!(first["copied"].as_array().unwrap().len(), 3, "{first}");
+        assert_eq!(first["paused"].as_array().unwrap().len(), 3, "{first}");
+        assert_eq!(active_count_at(&env.db(), "uid-b"), 3);
+        assert_eq!(active_count_at(&env.db(), "uid-a"), 0);
+        assert_eq!(env.rows_for("uid-b").len(), 3);
+
+        let b_ids = env.ids_of("uid-b");
+        assert_eq!(b_ids.len(), 3);
+        let second = sync_at_selected(&env.root, &env.db(), "uid-b", "uid-a", Some(&b_ids));
+        assert_eq!(second["ok"], true, "{second}");
+        let copied = second["copied"].as_array().unwrap();
+        assert_eq!(copied.len(), 3, "{second}");
+        assert!(
+            copied.iter().all(|item| item["resumed"] == true),
+            "命中同名暂停任务必须走复用并标 resumed：{second}"
+        );
+        assert_eq!(second["paused"].as_array().unwrap().len(), 3, "{second}");
+        assert!(second["skipped"].as_array().unwrap().is_empty(), "{second}");
+        assert_eq!(active_count_at(&env.db(), "uid-a"), 3);
+        assert_eq!(active_count_at(&env.db(), "uid-b"), 0);
+        assert_eq!(env.rows_for("uid-a").len(), 3, "复用不得新增副本行");
+    }
+
+    /// 源任务 PAUSED + 勾选 → 目标副本仍为 PAUSED，源不变，不进 paused。
+    #[test]
+    fn paused_source_copies_as_paused() {
+        let env = Env::new("paused-src");
+        env.add("p1", "uid-a", "暂停任务", "PAUSED");
+        let ids = vec!["p1".to_string()];
+        let report = sync_at_selected(&env.root, &env.db(), "uid-a", "uid-b", Some(&ids));
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["copied"].as_array().unwrap().len(), 1, "{report}");
+        assert!(report["paused"].as_array().unwrap().is_empty(), "{report}");
+        assert!(report["skipped"].as_array().unwrap().is_empty(), "{report}");
+        assert_eq!(env.status_of("p1"), "PAUSED", "暂停源任务不应被改动");
+        let target_status: String = Connection::open(env.db())
+            .unwrap()
+            .query_row(
+                "SELECT status FROM automations WHERE owner_user_id = 'uid-b' AND name = '暂停任务'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(target_status, "PAUSED");
+        assert_eq!(active_count_at(&env.db(), "uid-b"), 0);
+    }
+
+    /// 空勾选集合 = 本次不处理任何任务：成功、无副本、不写库。
+    #[test]
+    fn selected_empty_is_noop() {
+        let env = Env::new("empty-sel");
+        env.add("a1", "uid-a", "每日新闻", "ACTIVE");
+        let empty: Vec<String> = Vec::new();
+        let report = sync_at_selected(&env.root, &env.db(), "uid-a", "uid-b", Some(&empty));
+        assert_eq!(report["ok"], true, "{report}");
+        assert!(report["copied"].as_array().unwrap().is_empty(), "{report}");
+        assert!(report["paused"].as_array().unwrap().is_empty(), "{report}");
+        assert!(report["skipped"].as_array().unwrap().is_empty(), "{report}");
+        assert!(env.rows_for("uid-b").is_empty());
+        assert_eq!(env.status_of("a1"), "ACTIVE");
+        assert!(
+            !env.root.join("backups").exists(),
+            "空集合不应触发备份/写入"
+        );
+    }
+
+    /// 勾选里不存在或不属于源账号的 id → skipped 并带原因，不影响其它任务。
+    #[test]
+    fn selected_unknown_id_skipped() {
+        let env = Env::new("unknown-sel");
+        env.add("a1", "uid-a", "每日新闻", "ACTIVE");
+        env.add("b1", "uid-b", "别人的任务", "ACTIVE");
+        let ids = vec![
+            "nope".to_string(),
+            "b1".to_string(),
+            "a1".to_string(),
+            "a1".to_string(),
+        ];
+        let report = sync_at_selected(&env.root, &env.db(), "uid-a", "uid-b", Some(&ids));
+        assert_eq!(report["ok"], true, "{report}");
+        // 重复 id 去重后只处理一次
+        assert_eq!(report["copied"].as_array().unwrap().len(), 1, "{report}");
+        let skipped = report["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 2, "{report}");
+        assert_eq!(skipped[0]["name"], "nope");
+        assert_eq!(skipped[1]["name"], "b1");
+        assert_eq!(skipped[0]["reason"], "任务不存在或不属于当前账号");
+        assert_eq!(skipped[1]["reason"], "任务不存在或不属于当前账号");
     }
 }
