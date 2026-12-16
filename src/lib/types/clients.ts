@@ -288,13 +288,15 @@ export interface VscodeSession {
    */
   store?: "legacy" | "db";
   /**
-   * 工作区归属（仅 `store: "db"` 的行由后端下发，旧目录树没有这些字段）：
-   * `spaceName` 是库里保存的侧栏显示名，`cwd` 是 `workspace_key` 解码出的目录。
-   * 前端分组优先用 `spaceName`，其次 `cwd` 最后一段，都缺时回退「工作区 #N」。
+   * 工作区归属：新库（`store: "db"`）由后端下发 `spaceName` / `cwd`；
+   * 旧目录树只有不可逆的 `md5(工作区)`，后端能从客户端 `workspaceStorage` 反查到
+   * 真实目录名时下发 `workspaceName`。前端分组按 `spaceName` → `workspaceName` →
+   * `cwd` 最后一段命名，都没有时回退「工作区 #N」。
    */
   cwd?: string;
   spaceId?: string | null;
   spaceName?: string | null;
+  workspaceName?: string;
 }
 
 /** 复制某项会话的引用（工作区 hash + 会话 id）。 */

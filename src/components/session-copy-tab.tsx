@@ -165,13 +165,12 @@ export function buildGroups(sessions: VscodeSession[]): WorkspaceGroup[] {
 }
 
 /**
- * 工作区分组的显示名：新版会话库（`store: "db"`）带 `spaceName` / `cwd` 时用真实名称；
- * 旧目录树只有不可逆的 `md5(工作区)` 目录名、没有路径与名称，返回 `null` 由调用方兜底为
- * 「工作区 #N #hash」。
+ * 工作区分组的显示名：新版会话库（`store: "db"`）带 `spaceName` / `cwd`，旧目录树能反查到
+ * 真实目录时带 `workspaceName`；都没有时返回 `null`，由调用方兜底为「工作区 #N #hash」。
  */
 function workspaceGroupLabel(sessions: VscodeSession[]): string | null {
   for (const session of sessions) {
-    const name = session.spaceName?.trim();
+    const name = session.spaceName?.trim() || session.workspaceName?.trim();
     if (name) return name;
   }
   for (const session of sessions) {

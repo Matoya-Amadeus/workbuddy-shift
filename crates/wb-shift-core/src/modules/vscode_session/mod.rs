@@ -199,6 +199,7 @@ mod index_merge;
 mod list;
 mod paths;
 mod remap;
+mod workspace_names;
 
 #[allow(unused_imports)]
 pub(crate) use copy::copy_sessions_in_with;
@@ -235,4 +236,5 @@ mod tests {
     use super::remap::*;
     include!("tests/copy.rs");
     include!("tests/remap.rs");
+    include!("tests/workspace_names.rs");
 }

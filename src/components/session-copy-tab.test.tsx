@@ -101,6 +101,18 @@ describe("buildGroups", () => {
     expect(groups[0].label).toBe("JavBoss");
   });
 
+  it("旧目录树反查到真实目录名时显示目录名", () => {
+    const groups = buildGroups([
+      session({
+        id: "old",
+        workspaceHash: "9a471842000000000000000000000000",
+        workspaceName: "JavBoss",
+      }),
+    ]);
+
+    expect(groups[0].label).toBe("JavBoss");
+  });
+
   it("旧目录树没有名称字段时仍按「工作区 #N」兜底", () => {
     const groups = buildGroups([
       session({ id: "old", workspaceHash: "9a471842000000000000000000000000", updatedAt: 10 }),
