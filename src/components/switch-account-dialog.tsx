@@ -259,8 +259,23 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     try {
       if (projectPlan) {
         setProgress("正在同步项目…");
-        const result = await api.applyWorkBuddyProject(projectPlan.request, account.id);
-        toast.success(`项目「${result.projectName}」已${result.created ? "复制" : "同步"}`);
+        const succeeded: string[] = [];
+        const failed: { name: string; error: string }[] = [];
+        for (const item of projectPlan.items) {
+          try {
+            const result = await api.applyWorkBuddyProject(item.request, account.id);
+            succeeded.push(result.projectName || item.projectName);
+          } catch (e) {
+            failed.push({ name: item.projectName, error: api.asError(e) });
+          }
+        }
+        if (failed.length > 0) {
+          const okCount = succeeded.length;
+          throw new Error(
+            `项目批量同步未完成：${failed.map((f) => `${f.name}：${f.error}`).join("；")}${okCount ? `（已成功 ${okCount} 个）` : ""}；本次未切换账号。`,
+          );
+        }
+        toast.success(`已批量同步 ${succeeded.length} 个项目`);
         projectApplied = true;
         setProjectSelected(false);
         setProjectPlan(null);
@@ -513,7 +528,13 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
 
         <DialogFooter className="shrink-0 sm:justify-between">
           <div className="min-w-0 space-y-0.5">
-            <div className="text-sm font-medium">{projectPlan ? `项目「${projectPlan.projectName}」随本次切换处理` : summaryMain}</div>
+            <div className="text-sm font-medium">
+              {projectPlan
+                ? projectPlan.items.length === 1
+                  ? `项目「${projectPlan.items[0].projectName}」随本次切换处理`
+                  : `${projectPlan.items.length} 个项目随本次切换处理（${projectPlan.items.slice(0, 3).map((item) => item.projectName).join("、")}${projectPlan.items.length > 3 ? " 等" : ""}）`
+                : summaryMain}
+            </div>
             {projectPlan && (copyCount > 0 || syncCount > 0) && <div className="text-xs text-muted-foreground">{summaryMain}</div>}
             {summarySub && <div className="text-xs text-muted-foreground">{summarySub}</div>}
             {projectSelected && !projectPlan && (
