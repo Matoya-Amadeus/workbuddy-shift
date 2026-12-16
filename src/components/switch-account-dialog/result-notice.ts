@@ -95,7 +95,11 @@ export function notifySwitchResult({
   const linkedCount = copyReport?.alreadyLinked?.length ?? 0;
   const copyErrors = copyReport?.errors ?? [];
   if (copiedCount > 0) parts.push(`已复制 ${copiedCount} 个会话`);
-  if (linkedCount > 0) parts.push(`已关联 ${linkedCount} 个之前复制过的会话`);
+  if (linkedCount > 0) {
+    parts.push(
+      `已关联 ${linkedCount} 个之前复制过的会话（不会带新内容；要同步新内容请用「关联会话」里的同步）`,
+    );
+  }
   if (copyErrors.length > 0) parts.push(`会话复制失败 ${copyErrors.length} 个`);
   const syncReport = res.sessionSync;
   const syncedItems = syncReport?.synced ?? [];
