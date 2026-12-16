@@ -190,10 +190,29 @@ fn text_column(row: &[(String, rusqlite::types::Value)], column: &str) -> Option
     }
 }
 
-fn int_column(row: &[(String, rusqlite::types::Value)], column: &str) -> Option<i64> {
+/// 时间戳列：兼容旧版整数（秒/毫秒都认）与 WorkBuddy 5.13.1 的 TEXT（RFC3339 /
+/// `YYYY-MM-DD HH:MM:SS`）。解析失败返回 `None`（调用方按「不过期」照常复制）。
+fn timestamp_ms_column(row: &[(String, rusqlite::types::Value)], column: &str) -> Option<i64> {
     let (_, value) = row.iter().find(|(name, _)| name == column)?;
     match value {
-        rusqlite::types::Value::Integer(number) => Some(*number),
+        rusqlite::types::Value::Integer(n) => {
+            if *n <= 0 {
+                None
+            } else if *n < 100_000_000_000 {
+                Some(n.saturating_mul(1000))
+            } else {
+                Some(*n)
+            }
+        }
+        rusqlite::types::Value::Text(text) => {
+            let trimmed = text.trim();
+            if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+                return Some(parsed.timestamp_millis());
+            }
+            chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
+                .ok()
+                .map(|d| d.and_utc().timestamp_millis())
+        }
         _ => None,
     }
 }
@@ -235,6 +254,13 @@ const COPY_COLUMNS: &[&str] = &[
     "push_enabled",
     "push_channel",
     "push_target",
+    // WorkBuddy 5.13.1 实际存在的列（旧版没有时 insert_copy 会自动跳过）。
+    "push_to_wechat",
+    "push_to_wecom_bot",
+    "wecom_bot_source",
+    "wecom_bot_chat_id",
+    "expert_marketplace",
+    "plugin_ids_json",
 ];
 
 /// 复制时**不搬**的列：身份、归属、调度状态与时间戳一律由本模块重写。
@@ -271,6 +297,9 @@ fn simple_task_reason(row: &[(String, rusqlite::types::Value)]) -> Option<String
     }
     if non_empty("connector_ids_json") {
         return Some("任务引用了连接器，v1 不复制".to_string());
+    }
+    if non_empty("plugin_ids_json") {
+        return Some("任务引用了插件，v1 不复制".to_string());
     }
     if text_column(row, "space_id").is_some() {
         return Some("任务绑定了项目空间，v1 不复制".to_string());
@@ -381,13 +410,13 @@ pub fn sync_at(store_root: &Path, db: &Path, source_uid: &str, target_uid: &str)
             continue;
         }
         // once 且时间已过 / valid_until 已过：复制过去也不会执行。
-        if let Some(due) = int_column(&row, "scheduled_at") {
+        if let Some(due) = timestamp_ms_column(&row, "scheduled_at") {
             if text_column(&row, "schedule_type").as_deref() == Some("once") && due < now {
                 skipped.push(json!({"name": task.name, "reason": "一次性任务已过执行时间"}));
                 continue;
             }
         }
-        if let Some(until) = int_column(&row, "valid_until") {
+        if let Some(until) = timestamp_ms_column(&row, "valid_until") {
             if until < now {
                 skipped.push(json!({"name": task.name, "reason": "任务已过有效期"}));
                 continue;
@@ -612,6 +641,76 @@ mod tests {
             .unwrap();
         }
 
+        /// WorkBuddy 5.13.1 真实库的 34 列 `automations` 表结构（来自本机真实库副本的
+        /// `sqlite_master`，见 verify 证据 `real-schema.txt`）。
+        fn new_5131(name: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "wb_shift_automation_5131_{}_{name}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            let env = Env { root };
+            let conn = Connection::open(env.db()).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE automations (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    schedule_type TEXT NOT NULL DEFAULT 'recurring',
+                    next_run_at INTEGER,
+                    last_run_at INTEGER,
+                    cwds TEXT NOT NULL DEFAULT '[]',
+                    rrule TEXT NOT NULL DEFAULT '',
+                    scheduled_at TEXT,
+                    valid_from TEXT,
+                    valid_until TEXT,
+                    model_id TEXT,
+                    model_is_thinking INTEGER NOT NULL DEFAULT 0,
+                    push_to_wechat INTEGER NOT NULL DEFAULT 0,
+                    owner_user_id TEXT,
+                    owner_status TEXT NOT NULL DEFAULT 'legacy_unassigned',
+                    owner_source TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    deleted_at INTEGER,
+                    skills_json TEXT NOT NULL DEFAULT '[]',
+                    expert_id TEXT,
+                    expert_marketplace TEXT,
+                    connector_ids_json TEXT NOT NULL DEFAULT '[]',
+                    permission_mode TEXT,
+                    push_to_wecom_bot INTEGER NOT NULL DEFAULT 0,
+                    wecom_bot_source TEXT,
+                    context_window INTEGER,
+                    reasoning_effort TEXT,
+                    workspace_scope TEXT,
+                    wecom_bot_chat_id TEXT,
+                    space_id TEXT,
+                    plugin_ids_json TEXT NOT NULL DEFAULT '[]'
+                );",
+            )
+            .unwrap();
+            env
+        }
+
+        fn exec(&self, sql: &str) {
+            Connection::open(self.db())
+                .unwrap()
+                .execute_batch(sql)
+                .unwrap();
+        }
+
+        fn add_5131(&self, id: &str, uid: &str, name: &str, status: &str, schedule: &str) {
+            let conn = Connection::open(self.db()).unwrap();
+            conn.execute(
+                "INSERT INTO automations (id, name, prompt, status, schedule_type, rrule, \
+                 scheduled_at, owner_user_id, owner_status, created_at, updated_at) \
+                 VALUES (?1, ?2, 'p', ?3, ?4, 'FREQ=DAILY;BYHOUR=9', NULL, ?5, 'confirmed', 1, 1)",
+                rusqlite::params![id, name, status, schedule, uid],
+            )
+            .unwrap();
+        }
+
         fn status_of(&self, id: &str) -> String {
             let conn = Connection::open(self.db()).unwrap();
             conn.query_row(
@@ -757,5 +856,145 @@ mod tests {
         set_enabled(&paths, false).unwrap();
         assert!(!is_enabled(&paths));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 5.13.1 的 34 列 schema：真实存在的新列（推送/企微机器人/专家市场/插件列）不丢。
+    #[test]
+    fn copies_5131_columns_without_loss() {
+        let env = Env::new_5131("cols");
+        env.exec(
+            "INSERT INTO automations (id, name, prompt, status, schedule_type, rrule, \
+             scheduled_at, owner_user_id, owner_status, created_at, updated_at, \
+             push_to_wechat, push_to_wecom_bot, wecom_bot_source, wecom_bot_chat_id, \
+             expert_id, expert_marketplace, permission_mode, workspace_scope, \
+             context_window, reasoning_effort, model_id, model_is_thinking, cwds, \
+             skills_json, connector_ids_json, plugin_ids_json) \
+             VALUES ('a1', '每日新闻', 'p', 'ACTIVE', 'recurring', 'FREQ=DAILY', NULL, \
+             'uid-a', 'confirmed', 1, 1, 1, 1, 'group', 'chat-1', 'exp-1', 'experts', \
+             'acceptEdits', 'session', 200000, 'high', 'model-x', 1, '[\"/w\"]', '[]', '[]', '[]');",
+        );
+        let report = sync_at(&env.root, &env.db(), "uid-a", "uid-b");
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["copied"].as_array().unwrap().len(), 1, "{report}");
+
+        let conn = Connection::open(env.db()).unwrap();
+        let row: (
+            i64,
+            i64,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            i64,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT push_to_wechat, push_to_wecom_bot, wecom_bot_source, wecom_bot_chat_id, \
+                 expert_id, expert_marketplace, permission_mode, workspace_scope, \
+                 plugin_ids_json, context_window, reasoning_effort \
+                 FROM automations WHERE owner_user_id = 'uid-b'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                        row.get(9)?,
+                        row.get(10)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(row.0, 1, "push_to_wechat 丢失");
+        assert_eq!(row.1, 1, "push_to_wecom_bot 丢失");
+        assert_eq!(row.2, "group", "wecom_bot_source 丢失");
+        assert_eq!(row.3, "chat-1", "wecom_bot_chat_id 丢失");
+        assert_eq!(row.4, "exp-1");
+        assert_eq!(row.5, "experts", "expert_marketplace 丢失");
+        assert_eq!(row.6, "acceptEdits");
+        assert_eq!(row.7, "session");
+        assert_eq!(row.8, "[]", "plugin_ids_json 丢失");
+        assert_eq!(row.9, 200000);
+        assert_eq!(row.10, "high");
+        assert_eq!(env.status_of("a1"), "PAUSED");
+    }
+
+    /// 带插件引用的任务不复制（与技能/连接器/空间同一策略），源任务保持原状。
+    #[test]
+    fn skips_plugin_referencing_task() {
+        let env = Env::new_5131("plugin");
+        env.add_5131("p1", "uid-a", "带插件", "ACTIVE", "recurring");
+        env.exec("UPDATE automations SET plugin_ids_json = '[{\"id\":\"pl-1\"}]' WHERE id = 'p1';");
+        env.add_5131("p2", "uid-a", "空插件", "ACTIVE", "recurring");
+        env.exec("UPDATE automations SET plugin_ids_json = ' [] ' WHERE id = 'p2';");
+
+        let report = sync_at(&env.root, &env.db(), "uid-a", "uid-b");
+        assert_eq!(report["ok"], true, "{report}");
+        let skipped = report["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 1, "{report}");
+        assert!(
+            skipped[0]["reason"].as_str().unwrap().contains("插件"),
+            "{report}"
+        );
+        assert_eq!(report["copied"].as_array().unwrap().len(), 1, "{report}");
+        assert_eq!(env.rows_for("uid-b"), vec!["空插件"]);
+        assert_eq!(env.status_of("p1"), "ACTIVE", "跳过项不得暂停源任务");
+    }
+
+    /// 过期判断：5.13.1 的 TEXT ISO 与旧版整数毫秒/秒都要认。
+    #[test]
+    fn expiry_uses_iso_text_and_legacy_int() {
+        let env = Env::new_5131("expiry");
+        env.add_5131("old-iso", "uid-a", "过期一次性", "ACTIVE", "once");
+        env.exec("UPDATE automations SET scheduled_at = '2026-10-20T20:55:00.000Z' WHERE id = 'old-iso';");
+        env.add_5131("future-iso", "uid-a", "未来一次性", "ACTIVE", "once");
+        env.exec("UPDATE automations SET scheduled_at = '2099-01-01T00:00:00.000Z' WHERE id = 'future-iso';");
+        env.add_5131(
+            "expired-until",
+            "uid-a",
+            "过期有效期",
+            "ACTIVE",
+            "recurring",
+        );
+        env.exec("UPDATE automations SET valid_until = '2026-10-20 20:55:00' WHERE id = 'expired-until';");
+
+        let report = sync_at(&env.root, &env.db(), "uid-a", "uid-b");
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["copied"].as_array().unwrap().len(), 1, "{report}");
+        let skipped = report["skipped"].as_array().unwrap();
+        let reasons: Vec<&str> = skipped
+            .iter()
+            .map(|item| item["reason"].as_str().unwrap())
+            .collect();
+        assert!(reasons.iter().any(|r| r.contains("一次性")), "{report}");
+        assert!(reasons.iter().any(|r| r.contains("有效期")), "{report}");
+        assert_eq!(env.rows_for("uid-b"), vec!["未来一次性"]);
+        assert_eq!(env.status_of("old-iso"), "ACTIVE");
+
+        // 旧版 INTEGER 列：毫秒与秒（< 1e11 按秒折算）都要识别为已过期。
+        let legacy = Env::new("expiry-legacy");
+        legacy.add("ms", "uid-a", "毫秒过期", "ACTIVE");
+        legacy.exec("UPDATE automations SET schedule_type = 'once', scheduled_at = 1700000000000 WHERE id = 'ms';");
+        legacy.add("sec", "uid-a", "秒过期", "ACTIVE");
+        legacy.exec("UPDATE automations SET schedule_type = 'once', scheduled_at = 1700000000 WHERE id = 'sec';");
+        let report = sync_at(&legacy.root, &legacy.db(), "uid-a", "uid-b");
+        assert_eq!(report["copied"].as_array().unwrap().len(), 0, "{report}");
+        let reasons: Vec<&str> = report["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["reason"].as_str().unwrap())
+            .collect();
+        assert_eq!(reasons.len(), 2, "{report}");
+        assert!(reasons.iter().all(|r| r.contains("一次性")), "{report}");
     }
 }
