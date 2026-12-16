@@ -118,10 +118,23 @@ export function notifySwitchResult({
   if (archiveNoopCount > 0) parts.push(`${archiveNoopCount} 个会话本来已归档`);
   if (archivePending.length > 0) parts.push(`待同步 ${archivePending.length} 个会话`);
   if (archiveSkipped.length > 0) parts.push(`跳过 ${archiveSkipped.length} 个会话（归档）`);
+  // 定时任务同步（ISS-05）：复制/暂停/跳过计数进成功摘要，失败与跳过另起提示。
+  const auto = res.automationSync;
+  if ((auto?.copied?.length ?? 0) > 0) parts.push(`已同步 ${auto!.copied.length} 个定时任务`);
+  if ((auto?.paused?.length ?? 0) > 0) parts.push(`已暂停源账号 ${auto!.paused.length} 个定时任务`);
+  if ((auto?.skipped?.length ?? 0) > 0) parts.push(`跳过 ${auto!.skipped.length} 个定时任务`);
   // 成功清理：临时备份已回收，不再展示可还原路径；待清理项单独提示，不写进成功文案。
   toast.success(`已切换至「${nickname}」`, {
     description: parts.length ? parts.join("；") : `${variantAppName(accountVariant(account))} 已重启为目标账号。`,
   });
+  // 定时任务同步失败必须显式提示（账号已切换成功，不能只说成功）；有跳过时逐项给原因。
+  if (auto?.error) {
+    toast.error("定时任务同步未完成", { description: auto.error });
+  } else if ((auto?.skipped?.length ?? 0) > 0) {
+    toast.warning("部分定时任务未同步（已跳过）", {
+      description: auto!.skipped.map((item) => `${item.name}：${item.reason}`).join("；"),
+    });
+  }
   // 复制失败或被后端跳过时必须显式提示，不能静默当成成功。
   if (copyReport?.error) {
     toast.error("会话复制未执行", { description: copyReport.error });
