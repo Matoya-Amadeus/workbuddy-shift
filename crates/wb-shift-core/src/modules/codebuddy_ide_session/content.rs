@@ -461,27 +461,38 @@ pub(crate) fn member_snapshot(
 fn row_summary(session_id: &str) -> Option<(String, String, i64)> {
     let path = conversations::db_path()?;
     let conn = conversations::open_read_only(&path).ok()?;
-    conn.query_row(
+    // `workspace_display_name` 不是所有版本都有：缺列时项目标签回退「工作区 + hash」，
+    // 与 `conversations::list_sessions_in` 共用同一份列探测口径。
+    let name_column = conversations::workspace_name_column(&conn);
+    let sql = format!(
         "SELECT COALESCE(NULLIF(custom_title, ''), NULLIF(title, ''), '(无标题)'), \
                 COALESCE(workspace_key, ''), \
-                COALESCE(last_message_at, created_at, 0) \
-         FROM conversations WHERE id = ?1",
-        params![session_id],
-        |row| {
-            let title: String = row.get(0)?;
-            let workspace_key: String = row.get(1)?;
-            let updated_at: i64 = row.get(2)?;
-            Ok((title, workspace_key, updated_at.max(0)))
-        },
-    )
+                COALESCE(last_message_at, created_at, 0), \
+                {name_column} \
+         FROM conversations WHERE id = ?1"
+    );
+    conn.query_row(&sql, params![session_id], |row| {
+        let title: String = row.get(0)?;
+        let workspace_key: String = row.get(1)?;
+        let updated_at: i64 = row.get(2)?;
+        let workspace_name: String = row.get(3)?;
+        Ok((title, workspace_key, updated_at.max(0), workspace_name))
+    })
     .ok()
-    .map(|(title, workspace_key, updated_at)| {
-        // 项目标签与旧库同形（工作区 + hash 前 8 位），前端不区分来源就能一致展示。
-        let hash = super::conversations::stable_workspace_hash(&workspace_key);
-        let project = if workspace_key.trim().is_empty() {
-            String::new()
+    .map(|(title, workspace_key, updated_at, workspace_name)| {
+        // 项目标签优先用真实名称（库里 `workspace_display_name` 就是 IDE 侧栏显示的那个），
+        // 空值 / 客户端生成的临时空间名才回退「工作区 + hash 前 8 位」。
+        let display = workspace_name.trim();
+        let generated = conversations::is_generated_workspace_name(display);
+        let project = if !display.is_empty() && !generated {
+            display.to_string()
         } else {
-            format!("工作区 {}", &hash[..8.min(hash.len())])
+            let hash = super::conversations::stable_workspace_hash(&workspace_key);
+            if workspace_key.trim().is_empty() {
+                String::new()
+            } else {
+                format!("工作区 {}", &hash[..8.min(hash.len())])
+            }
         };
         (title, project, updated_at)
     })
