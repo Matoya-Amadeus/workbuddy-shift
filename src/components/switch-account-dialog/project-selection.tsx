@@ -172,7 +172,7 @@ export function SwitchProjectSelection({
   /** 单个项目：用户在 ProjectSyncPreview 里改勾选/确认解除绑定时重算是否可随本次切换执行。 */
   function changeSingleChoices(row: PreviewRow, selected: ProjectChoices) {
     if (!row.preview) return;
-    const ready = !requiresRemovalConfirmation(row.preview, selected);
+    const ready = !requiresRemovalConfirmation(row.preview, selected) || selected.acknowledgedRemovals;
     const nextRows = rows.map((item) => item.projectId === row.projectId
       ? { ...item, choices: selected, status: (ready ? "ready" : "needsConfirm") as PreviewRow["status"], reason: ready ? undefined : NEEDS_CONFIRM_REASON }
       : item);
