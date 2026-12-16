@@ -51,6 +51,14 @@ const NO_GROUP_LABEL = "未分组";
 const WORKBUDDY_DATA_ROOT_NAMES = new Set(["workbuddy_data", "workbuddy", "workbuddy ai"]);
 /** 客户端工作目录的时间戳形状：`2026-11-15-01-27-23`。 */
 const WORKBUDDY_WORKSPACE_TIMESTAMP = /^\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}$/;
+/**
+ * 客户端自动生成的临时空间/工作区名：`<yyyyMMddHHmm[ss]>-<8 位随机串>`，
+ * 例如 `20261205145652-y1rm9lu9`、`202612091615-nw9gv2tv`。
+ *
+ * 新版 WorkBuddy 会为「没有归属项目」的会话各自建一个临时空间，并把生成名写进
+ * `spaces.name` 或工作目录末段；不识别它就会把每个临时空间都当成真实项目列出来。
+ */
+const WORKBUDDY_GENERATED_SPACE_NAME = /^\d{12}(?:\d{2})?-[a-z0-9]{8}$/i;
 
 export function selectionState(sessions: Session[], selected: Set<string>) {
   const ids = sessions.map((s) => s.id);
@@ -186,16 +194,33 @@ export function isWorkBuddyTimestampDir(cwd: string): boolean {
   );
 }
 
+/** 是否是客户端自动生成的临时空间/工作区名（`20261205145652-y1rm9lu9` 这类）。 */
+export function isWorkBuddyGeneratedSpaceName(name: string): boolean {
+  return WORKBUDDY_GENERATED_SPACE_NAME.test(name.trim());
+}
+
+/** 会话的展示标签（空间名优先，其次 cwd 末段）是否仍是客户端自动生成名。 */
+function hasGeneratedSpaceLabel(session: Session): boolean {
+  const spaceName = session.spaceName?.trim() ?? "";
+  if (spaceName) return isWorkBuddyGeneratedSpaceName(spaceName);
+  const cwd = session.cwd.trim();
+  return cwd !== "" && isWorkBuddyGeneratedSpaceName(sessionFolderLabel(cwd));
+}
+
 /**
  * 分组键：有空间按空间；否则按 cwd 文件夹。
  *
  * 「未分组」只在**库支持空间**（后端下发了 `spaceId` 键）时启用：老库没有空间概念，
- * `cwd` 就是唯一线索，行为与改造前逐字一致。
+ * `cwd` 就是唯一线索，行为与改造前逐字一致。客户端自动生成的临时空间（不论它被落成
+ * 真实 `space_id + spaces.name`，还是没有空间、只有生成名目录）也统一收进「未分组」，
+ * 避免每条无项目会话各占一个「只有一条会话的空间」。
  */
 function sessionGroupKey(session: Session, spacesSupported: boolean): string {
   const spaceId = sessionSpaceId(session);
-  if (spaceId) return `${SPACE_KEY_PREFIX}${spaceId}`;
   const cwd = session.cwd.trim();
+  // 客户端自动生成的临时空间（不论是否落成真实 space_id + spaces.name）：统一「未分组」。
+  if (spacesSupported && hasGeneratedSpaceLabel(session)) return UNGROUPED_KEY;
+  if (spaceId) return `${SPACE_KEY_PREFIX}${spaceId}`;
   // 没有空间 + cwd 是客户端时间戳工作目录（或为空）：如实显示「未分组」，不冒充空间。
   if (spacesSupported && (cwd === "" || isWorkBuddyTimestampDir(cwd))) return UNGROUPED_KEY;
   return `${CWD_KEY_PREFIX}${cwd}`;

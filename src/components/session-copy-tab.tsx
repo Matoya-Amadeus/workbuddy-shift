@@ -159,9 +159,29 @@ export function buildGroups(sessions: VscodeSession[]): WorkspaceGroup[] {
   return entries.map(([hash, list], index) => ({
     key: hash,
     hash,
-    label: `工作区 #${index + 1}`,
+    label: workspaceGroupLabel(list) ?? `工作区 #${index + 1}`,
     sessions: [...list].sort((left, right) => right.updatedAt - left.updatedAt),
   }));
+}
+
+/**
+ * 工作区分组的显示名：新版会话库（`store: "db"`）带 `spaceName` / `cwd` 时用真实名称；
+ * 旧目录树只有不可逆的 `md5(工作区)` 目录名、没有路径与名称，返回 `null` 由调用方兜底为
+ * 「工作区 #N #hash」。
+ */
+function workspaceGroupLabel(sessions: VscodeSession[]): string | null {
+  for (const session of sessions) {
+    const name = session.spaceName?.trim();
+    if (name) return name;
+  }
+  for (const session of sessions) {
+    const cwd = session.cwd?.trim().replace(/[\\/]+$/, "");
+    if (!cwd) continue;
+    const parts = cwd.split(/[\\/]/);
+    const folder = parts[parts.length - 1]?.trim();
+    if (folder) return folder;
+  }
+  return null;
 }
 
 function maxUpdatedAt(sessions: VscodeSession[]): number {

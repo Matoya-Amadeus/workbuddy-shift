@@ -3,8 +3,9 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
 
 import { sessionActionLabels } from "@/lib/switch-account-summary";
+import type { VscodeSession } from "@/lib/types";
 
-import { SessionCopyTab } from "./session-copy-tab";
+import { buildGroups, SessionCopyTab } from "./session-copy-tab";
 
 /**
  * 会话动作「用词落地」的最后一段：`title` 这一跳。
@@ -62,5 +63,73 @@ describe("SessionCopyTab", () => {
     );
     expect(html).toContain("当前账号暂无可迁移的会话");
     expect(html).toContain("data-disabled");
+  });
+});
+
+describe("buildGroups", () => {
+  function session(overrides: Partial<VscodeSession> & { id: string }): VscodeSession {
+    return {
+      workspaceHash: "455fd57e000000000000000000000000",
+      title: `会话 ${overrides.id}`,
+      updatedAt: 1_700_000_000_000,
+      type: "craft",
+      hasHistory: true,
+      ...overrides,
+    };
+  }
+
+  it("新库会话有 spaceName 时显示真实空间名", () => {
+    const groups = buildGroups([
+      session({
+        id: "a",
+        store: "db",
+        cwd: "F:\\myWorkspace\\TraeProjects\\workbuddy-shift",
+        spaceId: "uri-v1:file:///F%3A/myWorkspace/TraeProjects/workbuddy-shift",
+        spaceName: "workbuddy-shift",
+      }),
+    ]);
+
+    expect(groups).toHaveLength(1);
+    expect(groups[0].label).toBe("workbuddy-shift");
+  });
+
+  it("新库会话没有 spaceName 时回退 cwd 最后一段目录名", () => {
+    const groups = buildGroups([
+      session({ id: "a", store: "db", cwd: "F:\\myWorkspace\\JavBoss\\" }),
+    ]);
+
+    expect(groups[0].label).toBe("JavBoss");
+  });
+
+  it("旧目录树没有名称字段时仍按「工作区 #N」兜底", () => {
+    const groups = buildGroups([
+      session({ id: "old", workspaceHash: "9a471842000000000000000000000000", updatedAt: 10 }),
+      session({ id: "new", workspaceHash: "455fd57e000000000000000000000000", updatedAt: 20 }),
+    ]);
+
+    expect(groups.map((group) => group.label)).toEqual(["工作区 #1", "工作区 #2"]);
+    expect(groups.map((group) => group.hash.slice(0, 8))).toEqual(["455fd57e", "9a471842"]);
+  });
+
+  it("同组多条会话取第一条可用的真实名称", () => {
+    const groups = buildGroups([
+      session({
+        id: "a",
+        updatedAt: 20,
+        store: "db",
+        cwd: "F:\\myWorkspace\\TraeProjects\\workbuddy-shift",
+        spaceName: null,
+      }),
+      session({
+        id: "b",
+        updatedAt: 10,
+        store: "db",
+        cwd: "F:\\myWorkspace\\TraeProjects\\workbuddy-shift",
+        spaceName: "workbuddy-shift",
+      }),
+    ]);
+
+    expect(groups).toHaveLength(1);
+    expect(groups[0].label).toBe("workbuddy-shift");
   });
 });
