@@ -66,6 +66,8 @@ mod tests {
     // Q25：探活 URL 覆盖（把探活打向本地桩，不联网）。
     use super::import::set_probe_url_override;
     include!("tests/import.rs");
+    // ISS-09（issue #109）：第三方 `expires_at` → `expiresAt` 归一化用例独立成文件。
+    include!("tests/expires_at.rs");
     include!("tests/crypto.rs");
     include!("tests/encrypted.rs");
     // T23：加密导入的探活（解密 → 探活 → 合并写回）。单独成文件是为了不把

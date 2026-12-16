@@ -167,7 +167,7 @@ export function EncryptedImportDialog({ open, onOpenChange, onImported }: Props)
                 跳过有效性检查（离线导入）
               </label>
               <p className="text-[11px] leading-4 text-muted-foreground">
-                不联网、不产生任何请求；导入后失效账号会在首次续期时暴露。
+                不联网、不产生任何请求；导入的账号仅作资料记录，不会自动续期、也不能用于切号；要使用需重新登录（OAuth）或完成安全交接。
               </p>
             </div>
           )}

@@ -13,10 +13,13 @@ const REFRESH_TOKEN_ALIASES: [&str; 1] = ["refreshToken"];
 /// 第三方号池「加密池密文」的前缀：本机无法解密，既不预览成可用凭据，也不入库。
 const FOREIGN_CIPHER_PREFIX: &str = "enc:v1:";
 
-/// 归一化一条导入记录：补齐 `access_token` / `refresh_token`，其余字段原样保留。
+/// 归一化一条导入记录：补齐 `access_token` / `refresh_token`，并把第三方字段
+/// `expires_at` 映射为 `expiresAt`（毫秒）；其余字段原样保留。
 ///
 /// - 规范键缺失、空串或不是凭据（普通对象 / 数字等）时，按 [`ACCESS_TOKEN_ALIASES`] /
 ///   [`REFRESH_TOKEN_ALIASES`] 的顺序回退；已有合法规范键时**不覆盖**。
+/// - `expiresAt` 缺失 / null / 非数字时，才从 `expires_at` 归一（见 [`expires_at_to_millis`]）；
+///   已有合法 `expiresAt` 时**不覆盖**。只影响展示与寿命判断，不改所有权 / 闸门。
 /// - 只加键不改名、不裁剪：`$wbEncrypted` 信封、`auth_raw`、来源端自定义字段都必须原样
 ///   透传到账号库（信封依赖本机 keyblob 才能解密，改写即失效）。
 fn normalize_import_record(item: &Value) -> Value {
@@ -38,7 +41,82 @@ fn normalize_import_record(item: &Value) -> Value {
             record.insert(canonical.to_string(), value);
         }
     }
+    normalize_expires_at(&mut record);
     Value::Object(record)
+}
+
+/// `expiresAt` 是否已经是可用数字：JSON 数字（整数或有限小数）；缺键 / null / 字符串 /
+/// 其它类型都算无效，可以从 `expires_at` 补。
+fn expires_at_is_valid(value: Option<&Value>) -> bool {
+    match value {
+        Some(Value::Number(number)) => {
+            number.as_i64().is_some() || number.as_f64().is_some_and(f64::is_finite)
+        }
+        _ => false,
+    }
+}
+
+/// 仅在 `expiresAt` 缺失或无效时，把 `expires_at` 归一为毫秒并写入 `expiresAt`。
+///
+/// 第三方号池（如 BuddyRelay）导出 `expires_at`（秒 / 毫秒 / 数字字符串 / RFC3339 /
+/// `YYYY-MM-DD HH:MM:SS` UTC）；解析失败或非法值直接忽略，不写 `expiresAt`。
+fn normalize_expires_at(record: &mut serde_json::Map<String, Value>) {
+    if expires_at_is_valid(record.get("expiresAt")) {
+        return;
+    }
+    let Some(raw) = record.get("expires_at") else {
+        return;
+    };
+    let Some(ms) = expires_at_to_millis(raw) else {
+        return;
+    };
+    record.insert("expiresAt".to_string(), json!(ms));
+}
+
+/// 把 `expires_at` 的常见形态折算成毫秒时间戳。
+///
+/// - 数值：`< 100_000_000_000` 视为秒（×1000），否则视为毫秒原样；
+/// - 字符串：纯数字串按同一规则；RFC3339 用 `chrono::DateTime::parse_from_rfc3339`；
+///   `YYYY-MM-DD HH:MM:SS` 按 UTC 解析；
+/// - 其余类型 / 非法值返回 `None`（调用方忽略，不写 `expiresAt`）。
+fn expires_at_to_millis(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => {
+            if let Some(raw) = number.as_i64() {
+                Some(epoch_to_millis(raw))
+            } else {
+                number
+                    .as_f64()
+                    .filter(|f| f.is_finite())
+                    .map(|f| epoch_to_millis(f as i64))
+            }
+        }
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(raw) = trimmed.parse::<i64>() {
+                return Some(epoch_to_millis(raw));
+            }
+            if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+                return Some(parsed.timestamp_millis());
+            }
+            chrono::NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S")
+                .ok()
+                .map(|dt| dt.and_utc().timestamp_millis())
+        }
+        _ => None,
+    }
+}
+
+/// 秒 / 毫秒二选一：小于 `100_000_000_000` 的值按秒（×1000），否则原样按毫秒。
+fn epoch_to_millis(raw: i64) -> i64 {
+    if raw < 100_000_000_000 {
+        raw.saturating_mul(1000)
+    } else {
+        raw
+    }
 }
 
 /// 该字段值是否为第三方加密池密文（`enc:v1:` 前缀，允许前导空白）。
