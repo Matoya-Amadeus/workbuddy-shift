@@ -182,6 +182,7 @@ export function AddLinkedSessionDialog({ client, variantScope, disabled, onDone,
     sourceAccountId,
     targetCount: targetOptions.length,
     variantScope,
+    hasWorkbuddyAiAccount,
   });
   /** 宿主名（成功提示 / 重开失败提示里要指名是哪个客户端）。 */
   const editorLabel = linkedSessionEditorLabel(client);

@@ -105,10 +105,15 @@ export function linkedSessionTargetHint(options: {
   sourceAccountId: string;
   targetCount: number;
   variantScope?: WbVariant;
+  /**
+   * 账号库里是否存在 WorkBuddy 国际版账号（ISS-04）：只有确实存在被排除的国际版账号时，
+   * 才能把「没有目标」归因于国际版不在候选中；否则仍按「没有另一个账号」提示。
+   */
+  hasWorkbuddyAiAccount?: boolean;
 }): string | null {
-  const { client, sourceAccountId, targetCount, variantScope } = options;
+  const { client, sourceAccountId, targetCount, variantScope, hasWorkbuddyAiAccount = false } = options;
   if (!sourceAccountId || targetCount > 0) return null;
-  if (client === "workbuddy") {
+  if (client === "workbuddy" && hasWorkbuddyAiAccount) {
     return "没有可用的 WorkBuddy 目标账号：WorkBuddy 国际版暂不支持会话复制，国际版账号不在候选中。";
   }
   if (linkedSessionScopesTargets(client) && variantScope) {
