@@ -144,4 +144,40 @@ describe("buildGroups", () => {
     expect(groups).toHaveLength(1);
     expect(groups[0].label).toBe("workbuddy-shift");
   });
+
+  it("spaceName 是客户端生成的临时空间名时过滤并回退「工作区 #1」（ISS-01）", () => {
+    const groups = buildGroups([
+      session({
+        id: "a",
+        store: "db",
+        cwd: "",
+        spaceName: "20261205145652-y1rm9lu9",
+      }),
+    ]);
+
+    expect(groups).toHaveLength(1);
+    expect(groups[0].label).toBe("工作区 #1");
+  });
+
+  it("spaceName 是真实项目名时原样显示（ISS-01）", () => {
+    const groups = buildGroups([
+      session({ id: "a", store: "db", cwd: "", spaceName: "真实项目" }),
+    ]);
+
+    expect(groups).toHaveLength(1);
+    expect(groups[0].label).toBe("真实项目");
+  });
+
+  it("生成名 spaceName 被过滤后仍可从 cwd 末段找到真实目录名（ISS-01）", () => {
+    const groups = buildGroups([
+      session({
+        id: "a",
+        store: "db",
+        cwd: "F:\\myWorkspace\\TraeProjects\\真实项目\\",
+        spaceName: "20261205145652-y1rm9lu9",
+      }),
+    ]);
+
+    expect(groups[0].label).toBe("真实项目");
+  });
 });

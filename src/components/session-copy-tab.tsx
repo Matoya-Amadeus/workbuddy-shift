@@ -1,5 +1,6 @@
 import { ChevronDown, ChevronRight } from "lucide-react";
 
+import { isWorkBuddyGeneratedSpaceName } from "@/components/session-tree";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Separator } from "@/components/ui/separator";
@@ -166,19 +167,23 @@ export function buildGroups(sessions: VscodeSession[]): WorkspaceGroup[] {
 
 /**
  * 工作区分组的显示名：新版会话库（`store: "db"`）带 `spaceName` / `cwd`，旧目录树能反查到
- * 真实目录时带 `workspaceName`；都没有时返回 `null`，由调用方兜底为「工作区 #N #hash」。
+ * 真实目录时带 `workspaceName`；客户端自动生成的临时空间名（`isWorkBuddyGeneratedSpaceName`，
+ * 如 `20261205145652-y1rm9lu9`）不展示，继续找下一个候选；都没有时返回 `null`，由调用方
+ * 兜底为「工作区 #N」。
  */
 function workspaceGroupLabel(sessions: VscodeSession[]): string | null {
   for (const session of sessions) {
-    const name = session.spaceName?.trim() || session.workspaceName?.trim();
-    if (name) return name;
+    const candidates = [session.spaceName?.trim(), session.workspaceName?.trim()];
+    for (const name of candidates) {
+      if (name && !isWorkBuddyGeneratedSpaceName(name)) return name;
+    }
   }
   for (const session of sessions) {
     const cwd = session.cwd?.trim().replace(/[\\/]+$/, "");
     if (!cwd) continue;
     const parts = cwd.split(/[\\/]/);
     const folder = parts[parts.length - 1]?.trim();
-    if (folder) return folder;
+    if (folder && !isWorkBuddyGeneratedSpaceName(folder)) return folder;
   }
   return null;
 }
