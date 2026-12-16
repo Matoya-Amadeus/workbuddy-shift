@@ -1297,12 +1297,14 @@ pub(super) fn workbuddy_project_label(
         .and_then(|row| row.get("spaceName"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|name| !name.is_empty());
+        .filter(|name| !name.is_empty())
+        // 客户端自动生成的临时空间名不是项目名：继续按 cwd 口径判断，不冒充真实项目。
+        .filter(|name| !is_generated_space_name(name));
     match space_name {
         Some(name) => name.to_string(),
         None => {
             let dir = basename(cwd);
-            if is_timestamp_dir_name(&dir) {
+            if is_timestamp_dir_name(&dir) || is_generated_space_name(&dir) {
                 String::new()
             } else {
                 dir
@@ -1313,6 +1315,12 @@ pub(super) fn workbuddy_project_label(
 
 fn project_label_of(client: SessionClient, row: Option<&Value>) -> String {
     if client != SessionClient::Jetbrains {
+        // 插件 / IDE 会话的项目标签优先用真实名称：新版会话库的行带 `spaceName` / `cwd`，
+        // 旧目录树的行由后端从 `workspaceStorage` 反查出 `workspaceName`。都没有时才回退
+        // 「工作区 <hash 前 8 位>」——不拿哈希冒充项目名，但也不能让列表空着。
+        if let Some(name) = workspace_display_name(row) {
+            return name;
+        }
         let hash = row
             .and_then(|row| row.get("workspaceHash"))
             .and_then(Value::as_str)
@@ -1336,6 +1344,42 @@ fn project_label_of(client: SessionClient, row: Option<&Value>) -> String {
         Some(path) => format!("项目：{path}"),
         None => "项目：未打开项目".to_string(),
     }
+}
+
+/// 行里能用的真实工作区/空间名：`spaceName` → `workspaceName` → `cwd` 末段。
+///
+/// 三者都是后端下发的可选字段：新库（`~/.codebuddy`）给 `spaceName` / `cwd`，旧目录树在
+/// 反查命中时给 `workspaceName`。客户端自动生成的临时空间名（`20261205145652-y1rm9lu9`）
+/// 不算真实名称，返回 `None` 让它继续走兜底，避免把生成名当成项目名。
+fn workspace_display_name(row: Option<&Value>) -> Option<String> {
+    let row = row?;
+    let text = |key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    };
+    for key in ["spaceName", "workspaceName"] {
+        let Some(name) = text(key) else { continue };
+        // 生成名（`20261205145652-y1rm9lu9`）不是真实项目名：跳过它继续看下一个线索。
+        if !is_generated_space_name(name) {
+            return Some(name.to_string());
+        }
+    }
+    let cwd = text("cwd")?;
+    let folder = basename(cwd);
+    if folder.is_empty() || is_generated_space_name(&folder) {
+        return None;
+    }
+    Some(folder)
+}
+
+/// 客户端自动生成的临时空间名：`<yyyyMMddHHmm[ss]>-<8 位随机串>`。
+///
+/// 与前端 `isWorkBuddyGeneratedSpaceName` 同口径：这类名字属于「没有归属项目」的会话，
+/// 当项目名展示只会把一个临时工作区说成真实项目。
+fn is_generated_space_name(name: &str) -> bool {
+    codebuddy_ide_session::is_generated_workspace_name(name)
 }
 
 pub(super) fn content_count(content: &ContentState) -> Option<usize> {
@@ -2462,6 +2506,93 @@ mod project_label_tests {
     use super::*;
     use serde_json::json;
     use std::collections::HashMap;
+
+    /// 插件 / IDE 行的项目标签优先用真实名称（新库 `spaceName`、旧目录树反查的 `workspaceName`）。
+    #[test]
+    fn plugin_rows_prefer_real_workspace_name() {
+        let with_space = json!({
+            "workspaceHash": "9a471842000000000000000000000000",
+            "spaceName": "workbuddy-shift",
+        });
+        assert_eq!(
+            project_label_of(SessionClient::CodebuddyIde, Some(&with_space)),
+            "workbuddy-shift"
+        );
+
+        let with_reverse_lookup = json!({
+            "workspaceHash": "9a471842000000000000000000000000",
+            "workspaceName": "JavBoss",
+        });
+        assert_eq!(
+            project_label_of(SessionClient::VscodeExt, Some(&with_reverse_lookup)),
+            "JavBoss"
+        );
+
+        let with_cwd = json!({
+            "workspaceHash": "9a471842000000000000000000000000",
+            "cwd": "F:\\myWorkspace\\JavBoss",
+        });
+        assert_eq!(
+            project_label_of(SessionClient::CodebuddyIde, Some(&with_cwd)),
+            "JavBoss"
+        );
+    }
+
+    /// 没有任何真实名称时才回退「工作区 <hash 前 8 位>」，行为与改造前逐字一致。
+    #[test]
+    fn plugin_rows_fall_back_to_hash_label() {
+        let row = json!({ "workspaceHash": "9a471842000000000000000000000000" });
+        assert_eq!(
+            project_label_of(SessionClient::CodebuddyIde, Some(&row)),
+            "工作区 9a471842"
+        );
+        // 行缺失（会话已删除）时仍给空串，不凭空调一个哈希出来。
+        assert_eq!(project_label_of(SessionClient::CodebuddyIde, None), "");
+    }
+
+    /// 客户端自动生成的临时空间名不当项目名：继续走 hash 兜底。
+    #[test]
+    fn generated_space_names_are_not_used_as_project_labels() {
+        let row = json!({
+            "workspaceHash": "9a471842000000000000000000000000",
+            "spaceName": "20261205145652-y1rm9lu9",
+        });
+        assert_eq!(
+            project_label_of(SessionClient::CodebuddyIde, Some(&row)),
+            "工作区 9a471842"
+        );
+        // cwd 末段是生成名时同样不采信。
+        let cwd_row = json!({
+            "workspaceHash": "9a471842000000000000000000000000",
+            "cwd": "D:/WorkBuddy_data/spaces/202612091615-nw9gv2tv",
+        });
+        assert_eq!(
+            project_label_of(SessionClient::CodebuddyIde, Some(&cwd_row)),
+            "工作区 9a471842"
+        );
+    }
+
+    /// WorkBuddy 的自动生成临时空间名同样不当项目名：`spaceName` 与 `cwd` 两条线索都要拦。
+    #[test]
+    fn workbuddy_generated_space_names_are_not_project_labels() {
+        let cwd = r"D:/WorkBuddy_data/spaces/20261205145652-y1rm9lu9";
+        assert_eq!(
+            workbuddy_project_label(None, cwd, &HashMap::new()),
+            "",
+            "生成名目录不得当成项目名"
+        );
+        let row = json!({ "cwd": cwd, "spaceName": "20261205145652-y1rm9lu9" });
+        assert_eq!(
+            workbuddy_project_label(Some(&row), cwd, &HashMap::new()),
+            ""
+        );
+        // 同一个 cwd 但空间名是真名时照旧用真名。
+        let named = json!({ "cwd": cwd, "spaceName": "workbuddy-shift" });
+        assert_eq!(
+            workbuddy_project_label(Some(&named), cwd, &HashMap::new()),
+            "workbuddy-shift"
+        );
+    }
 
     /// 现场数据：`sessions.cwd` 是当前 workspace 时间戳目录，`spaces.name` 才是项目名。
     #[test]

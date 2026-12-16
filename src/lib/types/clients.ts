@@ -287,6 +287,16 @@ export interface VscodeSession {
    * 新版会话的正文是与终端 CLI 共用的 JSONL，复制时只改会话库里的账号归属，不搬文件。
    */
   store?: "legacy" | "db";
+  /**
+   * 工作区归属：新库（`store: "db"`）由后端下发 `spaceName` / `cwd`；
+   * 旧目录树只有不可逆的 `md5(工作区)`，后端能从客户端 `workspaceStorage` 反查到
+   * 真实目录名时下发 `workspaceName`。前端分组按 `spaceName` → `workspaceName` →
+   * `cwd` 最后一段命名，都没有时回退「工作区 #N」。
+   */
+  cwd?: string;
+  spaceId?: string | null;
+  spaceName?: string | null;
+  workspaceName?: string;
 }
 
 /** 复制某项会话的引用（工作区 hash + 会话 id）。 */

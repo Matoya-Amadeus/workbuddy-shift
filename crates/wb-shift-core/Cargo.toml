@@ -21,6 +21,8 @@ semver = "1"
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 uuid = { workspace = true, features = ["v4"] }
 dirs = "5"
+# 旧版工作区目录名反查：目录名是 md5(工作区路径)，需要按同一口径回算比对。
+md5 = "0.7"
 chrono.workspace = true
 # backup：会话同步前用 SQLite 在线备份 API 生成一致快照，不直接 cp 活动库。
 rusqlite = { workspace = true, features = ["bundled", "backup"] }

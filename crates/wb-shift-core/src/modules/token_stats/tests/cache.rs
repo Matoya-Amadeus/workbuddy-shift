@@ -50,3 +50,42 @@
 
         fs::remove_dir_all(root).expect("remove fixture");
     }
+
+    /// 客户端自动生成的临时工作区名不当项目名：记录里的 `cwd` 命中生成名时，
+    /// 项目名回退到文件所在的项目目录，而不是把一串临时数字写进「项目 Top 10」。
+    #[test]
+    fn generated_workspace_dirs_do_not_become_project_names() {
+        let now = crate::modules::config::now_ms();
+        let root = std::env::temp_dir().join(format!(
+            "workbuddy-shift-token-stats-generated-{}-{now}",
+            std::process::id()
+        ));
+        let project = root.join("fixture-project");
+        fs::create_dir_all(&project).expect("create fixture dirs");
+        let record = json!({
+            "timestamp": now - 1_000,
+            "cwd": "D:/WorkBuddy_data/spaces/20261205145652-y1rm9lu9",
+            "message": { "usage": { "input_tokens": 5, "output_tokens": 1 } }
+        })
+        .to_string()
+            + "\n";
+        fs::write(project.join("session-generated.jsonl"), record).expect("write fixture");
+
+        let result = source(root.clone(), "fixture", None, false);
+        let names = result["projects"]
+            .as_array()
+            .map(|projects| {
+                projects
+                    .iter()
+                    .filter_map(|item| item["key"].as_str().map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        assert!(
+            !names.iter().any(|name| name.contains("20261205145652")),
+            "生成名不得成为项目名：{names:?}"
+        );
+        assert!(names.iter().any(|name| name == "fixture-project"), "{names:?}");
+
+        fs::remove_dir_all(root).expect("remove fixture");
+    }

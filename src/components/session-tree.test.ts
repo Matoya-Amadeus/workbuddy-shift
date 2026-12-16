@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   buildSessionTree,
   groupSessionsBySpace,
+  isWorkBuddyGeneratedSpaceName,
   isWorkBuddyTimestampDir,
   sessionCwdTitle,
   sessionFolderLabel,
@@ -132,6 +133,52 @@ describe("groupSessionsBySpace", () => {
     expect(onlyNull[0].label).toBe("workbuddy-shift");
   });
 
+  it("客户端自动生成的临时空间（生成名 spaceName）折叠进「未分组」", () => {
+    const groups = groupSessionsBySpace([
+      session({
+        id: "g1",
+        cwd: "D:/WorkBuddy_data/spaces/20261205145652-y1rm9lu9",
+        spaceId: "space-gen-1",
+        spaceName: "20261205145652-y1rm9lu9",
+      }),
+      session({
+        id: "g2",
+        cwd: "D:/WorkBuddy_data/spaces/202612091615-nw9gv2tv",
+        spaceId: "space-gen-2",
+        spaceName: "202612091615-nw9gv2tv",
+      }),
+      session({ id: "w1", cwd: "D:/repos/workbuddy-shift", spaceId: "space-w", spaceName: "workbuddy-shift" }),
+    ]);
+
+    expect(groups.map((group) => group.label)).toEqual(["workbuddy-shift", "未分组"]);
+    expect(groups[1].sessions.map((item) => item.id)).toEqual(["g1", "g2"]);
+    expect(groups.some((group) => group.label === "20261205145652-y1rm9lu9")).toBe(false);
+  });
+
+  it("没有 spaceId 但 cwd 是生成名目录时同样折叠进「未分组」", () => {
+    const groups = groupSessionsBySpace([
+      session({
+        id: "g1",
+        cwd: "D:/WorkBuddy_data/spaces/20261205145652-y1rm9lu9",
+        spaceId: null,
+        spaceName: null,
+      }),
+      session({ id: "w1", cwd: "D:/repos/workbuddy-shift", spaceId: null, spaceName: null }),
+    ]);
+
+    expect(groups.map((group) => group.label)).toEqual(["workbuddy-shift", "未分组"]);
+    expect(groups[1].sessions.map((item) => item.id)).toEqual(["g1"]);
+  });
+
+  it("名字只是含时间数字/连字符的真实空间不误折叠", () => {
+    const groups = groupSessionsBySpace([
+      session({ id: "a", cwd: "/ws/a", spaceId: "space-a", spaceName: "release-2026-11-05" }),
+      session({ id: "b", cwd: "/ws/b", spaceId: "space-b", spaceName: "2026_11_16_13-46-13" }),
+    ]);
+
+    expect(groups.map((group) => group.label)).toEqual(["release-2026-11-05", "2026_11_16_13-46-13"]);
+  });
+
   it("空间顺序沿用入参（最近活动在前）", () => {
     const groups = groupSessionsBySpace([
       session({ id: "new", spaceId: "space-b", spaceName: "B" }),
@@ -197,6 +244,20 @@ describe("isWorkBuddyTimestampDir", () => {
     expect(isWorkBuddyTimestampDir("2026-11-15-01-27-23")).toBe(false);
     expect(isWorkBuddyTimestampDir("D:/WorkBuddy_data/2026-11-15")).toBe(false);
     expect(isWorkBuddyTimestampDir("")).toBe(false);
+  });
+});
+
+describe("isWorkBuddyGeneratedSpaceName", () => {
+  it("识别客户端生成的临时空间名（12/14 位时间前缀 + 8 位随机串）", () => {
+    expect(isWorkBuddyGeneratedSpaceName("20261205145652-y1rm9lu9")).toBe(true);
+    expect(isWorkBuddyGeneratedSpaceName("202612091615-nw9gv2tv")).toBe(true);
+    expect(isWorkBuddyGeneratedSpaceName(" 20261128214203-u7i2jp2j ")).toBe(true);
+    // 用户真实项目名不误伤。
+    expect(isWorkBuddyGeneratedSpaceName("workbuddy-shift")).toBe(false);
+    expect(isWorkBuddyGeneratedSpaceName("release-2026-11-05")).toBe(false);
+    expect(isWorkBuddyGeneratedSpaceName("2026-11-15-01-27-23")).toBe(false);
+    expect(isWorkBuddyGeneratedSpaceName("20261205145652-y1rm9lu9-extra")).toBe(false);
+    expect(isWorkBuddyGeneratedSpaceName("")).toBe(false);
   });
 });
 

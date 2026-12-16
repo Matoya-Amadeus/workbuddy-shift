@@ -123,7 +123,7 @@ mod switch;
 pub(crate) use content::{
     append_body, member_snapshot, read_content, replace_body, session_title, touch_conversation,
 };
-pub(crate) use conversations::conversation_account_uids;
+pub(crate) use conversations::{conversation_account_uids, is_generated_workspace_name};
 pub(crate) use copy::copy_codebuddy_ide_sessions_in;
 pub use list::{
     list_codebuddy_ide_sessions, list_current_codebuddy_ide_sessions,

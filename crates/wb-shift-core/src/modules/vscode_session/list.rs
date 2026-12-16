@@ -8,6 +8,7 @@ use super::index_merge::*;
 use super::paths::*;
 #[allow(unused_imports)]
 use super::remap::*;
+use super::workspace_names::workspace_names_for;
 use super::*;
 
 // ---------------------------------------------------------------------------
@@ -50,6 +51,9 @@ pub fn list_sessions_in_store(spec: SessionStoreSpec, root: &Path, uid: &str) ->
     let mut sessions: Vec<Value> = Vec::new();
     let mut skipped = 0usize;
     let data_root = root.to_string_lossy().to_string();
+    // 旧目录树只有不可逆的 md5(工作区) 目录名：从客户端 workspaceStorage 反查真实目录名，
+    // 命中就随行下发 `workspaceName`。
+    let workspace_names = workspace_names_for(spec);
 
     if !is_safe_uid(uid) {
         return json!({
@@ -111,6 +115,7 @@ pub fn list_sessions_in_store(spec: SessionStoreSpec, root: &Path, uid: &str) ->
                     .unwrap_or("")
                     .to_string();
                 let has_history = conversation_has_history(&ws_dir, id);
+                let workspace_name = workspace_names.get(&workspace_hash).cloned();
                 let mut row = json!({
                     "id": id,
                     "workspaceHash": workspace_hash,
@@ -119,6 +124,9 @@ pub fn list_sessions_in_store(spec: SessionStoreSpec, root: &Path, uid: &str) ->
                     "type": conv_type,
                     "hasHistory": has_history,
                 });
+                if let Some(name) = workspace_name {
+                    row["workspaceName"] = json!(name);
+                }
                 // 只有「客户端段之后是项目 key」的数据仓才带项目字段：
                 // VS Code / CodeBuddy IDE 的载荷保持逐字不变（那一级恒为账号 uid）。
                 if spec.scope == ScopeSegment::ProjectKey {

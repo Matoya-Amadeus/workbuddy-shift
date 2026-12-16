@@ -197,8 +197,40 @@ fn has_table(conn: &Connection, name: &str) -> bool {
     .unwrap_or(false)
 }
 
+/// `workspace_display_name` 的 SELECT 表达式：缺列时用空串顶替。
+///
+/// 该列不是所有 CLI / IDE 版本都有（旧库只有 `workspace_key`）；缺列时项目标签回退
+/// 「工作区 + hash」，而不是整行查不出来。`content` 的新库会话快照共用这一份口径。
+pub(crate) fn workspace_name_column(conn: &Connection) -> &'static str {
+    if has_column(conn, "conversations", "workspace_display_name") {
+        "COALESCE(workspace_display_name, '')"
+    } else {
+        "''"
+    }
+}
+
+/// 客户端自动生成的临时空间名：`<yyyyMMddHHmm[ss]>-<8 位随机串>`（如 `20261205145652-y1rm9lu9`）。
+///
+/// 这类名字属于「没有归属项目」的会话，当项目名展示会把临时工作区说成真实项目；展示层
+/// 一律跳过它、继续用下面的兜底口径。与前端 `isWorkBuddyGeneratedSpaceName` 同口径。
+pub(crate) fn is_generated_workspace_name(name: &str) -> bool {
+    let Some((stamp, suffix)) = name.trim().split_once('-') else {
+        return false;
+    };
+    let stamp_ok =
+        (stamp.len() == 12 || stamp.len() == 14) && stamp.bytes().all(|byte| byte.is_ascii_digit());
+    stamp_ok
+        && suffix.len() == 8
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
 /// 某列是否存在（`revision` 等字段随 CLI 版本增减）。
-fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
+///
+/// `pub(super)`：`content` 的新库会话快照也要按列存在性拼 SQL（`workspace_display_name`
+/// 不是所有版本都有），与这里保持同一份探测口径。
+pub(crate) fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
     conn.prepare(&format!("PRAGMA table_info({table})"))
         .and_then(|mut statement| {
             let names = statement.query_map([], |row| row.get::<_, String>(1))?;

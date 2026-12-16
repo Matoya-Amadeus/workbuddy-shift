@@ -481,12 +481,16 @@ pub(super) fn project_name(root: &Path, file: &Path) -> String {
 /// 记录自带 `cwd` 时取它的 basename；取不到时返回 `None`，由调用方回退到文件
 /// 所在的项目目录。返回借用而不是 `String`：项目名同样高度重复，统一由
 /// [`intern`] 驻留。
+///
+/// 客户端自动生成的临时工作区名（`20261205145652-y1rm9lu9` 这类）不是项目：返回 `None`
+/// 让调用方回退到文件所在目录，否则 Token 统计的「项目 Top 10」会被一串临时目录占满。
 pub(super) fn record_project(cwd: Option<&Value>) -> Option<&str> {
     cwd.and_then(Value::as_str)
         .map(Path::new)
         .and_then(Path::file_name)
         .and_then(|name| name.to_str())
         .map(str::trim)
+        .filter(|name| !crate::modules::codebuddy_ide_session::is_generated_workspace_name(name))
         .filter(|name| !name.is_empty() && name.len() <= 120)
 }
 
