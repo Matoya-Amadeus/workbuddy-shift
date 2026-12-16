@@ -175,7 +175,8 @@ function ProjectSyncContent({
 
   /** 批量执行：顺序逐项执行，单条失败继续下一个；结束后留在弹窗里展示逐项结果。 */
   async function applyBatch() {
-    if (busy || readyRows.length === 0) return;
+    // 已执行过就不再允许重复提交：预览凭据虽由后端校验，但 UI 不能给二次点击的机会（会重复写云端）。
+    if (busy || readyRows.length === 0 || batchResults.length > 0) return;
     setError("");
     setBusy(true);
     const results: ProjectBatchResult[] = [];
@@ -343,8 +344,11 @@ function ProjectSyncContent({
           >确认{preview.target ? "同步" : "复制"}</Button>
         )}
         {selectedCount >= 2 && batchRows.length > 0 && (
-          <Button disabled={busy || readyRows.length === 0} onClick={() => void applyBatch()}>
-            {busy ? "处理中…" : "确认批量执行"}
+          <Button
+            disabled={busy || readyRows.length === 0 || batchResults.length > 0}
+            onClick={() => void applyBatch()}
+          >
+            {busy ? "处理中…" : batchResults.length > 0 ? "批量执行完成" : "确认批量执行"}
           </Button>
         )}
       </DialogFooter>
