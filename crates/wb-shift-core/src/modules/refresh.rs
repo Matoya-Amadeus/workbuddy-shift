@@ -1674,6 +1674,35 @@ pub(crate) fn account_active_in_client(account: &Value) -> bool {
     active_client_decision(true, process_running, last_used_at, now_ms())
 }
 
+/// 已读到的 live 根上，能否取出「同身份 + 明文 access token」并回填。
+///
+/// 与 [`adopt_plaintext_live_credentials`] 的放行条件是同一份函数，不是两份拷贝：
+/// 身份只认 [`auth_file::same_account`]（不退回 email）；access token 取不到，或取出来是
+/// `$wbEncrypted` 信封，都是 `None`。refresh token 单独是信封而 access token 是明文时仍放行
+/// ——现有 adopt 只拦 access token，快照的 `handoffClaimable` 必须跟着这条，不能另加一刀。
+///
+/// 不读文件、不看设备角色、不看 owner、不看官方客户端进程是否仍在跑。那些由
+/// `claim_shift_handoff` 另判：进程还在时交接会失败，但 live 明文仍在，按钮应保持
+/// 「尝试安全交接」，而不是改口成 OAuth。
+fn plaintext_live_credentials(account: &Value, root: &Value) -> Option<LiveCredentials> {
+    if !auth_file::same_account(account, root) {
+        return None;
+    }
+    let credentials = LiveCredentials::from_auth_file(root)?;
+    if is_envelope_value(&credentials.access_token) {
+        return None;
+    }
+    Some(credentials)
+}
+
+/// 所有权快照用的布尔口径：与 [`adopt_plaintext_live_credentials`] 同真假。
+///
+/// 调用方已经按档位读过 live 根（`renewal_ownership_snapshot` 每档位只读一次文件），
+/// 这里不再碰磁盘。
+pub(crate) fn live_root_has_plaintext_credentials(account: &Value, root: &Value) -> bool {
+    plaintext_live_credentials(account, root).is_some()
+}
+
 /// 读 live 认证文件，取回「同身份 + 明文 + 可读」的凭据回填副本（不发请求、不落盘、不取锁）。
 ///
 /// 安全交接（credential_owner::claim_shift_handoff）与 adopt 路径共用这一份解析口径，
@@ -1684,13 +1713,7 @@ pub(crate) fn adopt_plaintext_live_credentials(account: &Value) -> Option<Value>
         LiveAuthState::Parsed(root) => root,
         LiveAuthState::Absent | LiveAuthState::Unreadable => return None,
     };
-    if !auth_file::same_account(account, &root) {
-        return None;
-    }
-    let credentials = LiveCredentials::from_auth_file(&root)?;
-    if is_envelope_value(&credentials.access_token) {
-        return None;
-    }
+    let credentials = plaintext_live_credentials(account, &root)?;
     let mut next = account.clone();
     apply_live_credentials(&mut next, &credentials);
     Some(next)

@@ -141,4 +141,31 @@ describe("RenewalMigrationPanel", () => {
     expect(html).toContain("不会发出任何续期请求");
     expect(html).toContain("账号数据也不会丢");
   });
+
+  it("账号库明文但 live 不可交接：列表给「重新登录（OAuth）」，不再出现「尝试安全交接」", () => {
+    const html = render(
+      [account("a", "一号账号", "plain")],
+      controller([entry("a", "unknown", false, { live: true, handoffClaimable: false })]),
+    );
+    expect(html).toContain("重新登录（OAuth）");
+    expect(html).not.toContain("尝试安全交接");
+  });
+
+  it("交接失败读回仍不可交接：列表回退为「重新登录（OAuth）」", () => {
+    const html = render(
+      [account("a", "一号账号", "plain")],
+      controller([entry("a", "handoff_pending", false, { live: true, handoffClaimable: false })]),
+    );
+    expect(html).toContain("重新登录（OAuth）");
+    expect(html).not.toContain("尝试安全交接");
+  });
+
+  it("后端判定可交接：列表保留「尝试安全交接」", () => {
+    const html = render(
+      [account("a", "一号账号", "plain")],
+      controller([entry("a", "unknown", false, { live: true, handoffClaimable: true })]),
+    );
+    expect(html).toContain("尝试安全交接");
+    expect(html).not.toContain("重新登录（OAuth）");
+  });
 });

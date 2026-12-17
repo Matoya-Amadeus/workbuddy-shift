@@ -140,14 +140,58 @@ export function needsOAuthRelogin(owner: RenewalOwner): boolean {
 const REDUNDANT_REASON_CODES = new Set(["official_client_owned", "handoff_pending"]);
 
 /**
+ * `unknown` / `handoff_pending` 能不能走安全交接。
+ *
+ * 新快照带了 `handoffClaimable` 就只认它（`=== true`）。旧快照没有这个字段时，退回
+ * 「live 就是它，且账号库不是信封」，既有夹具不用改。
+ */
+function unknownOwnerCanClaim(
+  entry: RenewalAccountOwnership,
+  credentialKind?: CredentialKind,
+): boolean {
+  if (entry.handoffClaimable !== undefined) return entry.handoffClaimable === true;
+  return entry.live === true && credentialKind !== "envelope";
+}
+
+/**
+ * 不能交接时的恢复文案。
+ *
+ * `live === true` 且后端明确 `handoffClaimable === false`：官方客户端登的就是这个账号，
+ * 只是明文验不出来（典型是 live 文件为加密信封）。不能再说「这个账号不是当前登着的那个」。
+ * 其余情况保持旧文案：账号库信封说信封，否则说交接只接受当前登录的那个账号。
+ */
+function unknownOwnerReloginRecovery(
+  entry: RenewalAccountOwnership,
+  credentialKind?: CredentialKind,
+): string {
+  if (entry.handoffClaimable === false && entry.live === true) {
+    return (
+      "官方客户端当前凭据是加密信封，或本机无法验证明文，安全交接不会成功。请重新登录（OAuth）一次；" +
+      "登录成功后这个账号会立刻恢复由本机续期，而且只需做一次。"
+    );
+  }
+  if (credentialKind === "envelope") {
+    return (
+      "这份凭据是加密信封，本机读不到明文，安全交接不会成功。请重新登录（OAuth）一次；" +
+      "登录成功后这个账号会立刻恢复由本机续期，而且只需做一次。"
+    );
+  }
+  return (
+    "安全交接只能交接「官方客户端当前登着的那个账号」；这个账号不是，交接必然失败。" +
+    "请重新登录（OAuth）一次；登录成功后这个账号会立刻恢复由本机续期，而且只需做一次。"
+  );
+}
+
+/**
  * 账号卡的续期状态徽标。
  *
  * - 主机 + shift + 放行：返回 null（正常账号不挂徽标，避免整页噪音）；
  * - 只读设备：每张卡都说明「本机不会续期」，否则卡片看起来仍像能点；
  * - 其余非 shift owner 一律显示原因 + 恢复动作。
  *
- * `credentialKind` 只用于一件判断：信封账号的「尝试安全交接」**必然失败**（后端要求
- * live 明文可验证），所以不给这个按钮，直接给 OAuth 或「切号恢复」的正确指引。
+ * `credentialKind` 只在旧快照没带 `handoffClaimable` 时参与判断：信封账号的「尝试安全交接」
+ * **必然失败**（后端要求 live 明文可验证）。新快照以 `handoffClaimable` 为准，不再用账号库
+ * 里的凭据形态去猜 live 文件是不是明文。
  */
 export function cardRenewalBadge(
   role: RenewalRole | null,
@@ -231,26 +275,17 @@ export function cardRenewalBadge(
       actionLabel: "重新登录（OAuth）",
     };
   }
-  // ISS-10（issue #100）：`unknown` / `handoff_pending` 原来一律给「尝试安全交接」，但
-  // 交接的实现（`gate.rs::claim_shift_handoff` → `adopt_live_credentials`）只能 adopt
-  // **官方客户端当前登着的那个账号**的明文凭据：
-  //   · 客户端还在跑 → 直接拒绝（「官方客户端仍在运行」）；
-  //   · 不是 live 里的那个身份 → 「身份不符」；
-  //   · 加密信封 → 「加密信封」，读不到明文。
-  // 迁移期 N 个账号里最多只有 1 个满足，其余点一次失败一次。所以这里只在「本机 live 就是
-  // 它 + 明文可验证」时保留交接，其余直接给唯一能成功的动作：OAuth 一次。
+  // ISS-10（issue #100）/ issue #113：`unknown` / `handoff_pending` 只在「能交接」时保留按钮。
+  // 交接实现（`claim_shift_handoff` → `adopt_plaintext_live_credentials`）只能 adopt
+  // 官方客户端当前登着的那个账号的明文 access token。账号库的 `credentialKind` 不是这份
+  // 文件：库里是明文、live 是信封时，旧判据会给出一个必然失败的「尝试安全交接」。
   if (entry.owner === "unknown" || entry.owner === "handoff_pending") {
-    const claimable = entry.live === true && credentialKind !== "envelope";
+    const claimable = unknownOwnerCanClaim(entry, credentialKind);
     if (!claimable) {
       return {
         ...badge,
         reason: null,
-        recovery:
-          credentialKind === "envelope"
-            ? "这份凭据是加密信封，本机读不到明文，安全交接不会成功。请重新登录（OAuth）一次；" +
-              "登录成功后这个账号会立刻恢复由本机续期，而且只需做一次。"
-            : "安全交接只能交接「官方客户端当前登着的那个账号」；这个账号不是，交接必然失败。" +
-              "请重新登录（OAuth）一次；登录成功后这个账号会立刻恢复由本机续期，而且只需做一次。",
+        recovery: unknownOwnerReloginRecovery(entry, credentialKind),
         action: "relogin",
         actionLabel: "重新登录（OAuth）",
       };

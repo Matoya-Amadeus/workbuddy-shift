@@ -556,3 +556,121 @@ async fn handoff_snapshot_allows_switch_back_without_clearing_revoked() {
         "revoked 只能由 OAuth 清除"
     );
 }
+
+/// issue #113：`handoffClaimable` 与 `adopt_plaintext_live_credentials` 同真假。
+///
+/// 账号库始终是明文。变的是 live 认证文件：信封 / 同账号明文 / 别人 / 缺失 / 损坏。
+/// 只读角色和 revoked 不改这个布尔——它们由 `claim_shift_handoff` 另拒，快照只回答
+/// 「live 明文能不能 adopt」。
+#[tokio::test]
+async fn snapshot_handoff_claimable_matches_plaintext_adopt() {
+    let _env = lock_env().await;
+    let sandbox = Sandbox::new("handoff-claimable");
+    let account = shift_account("acc-claim", "rt-store");
+    sandbox.account(&account);
+    seed(&account, OwnerState::Unknown, 0, "");
+
+    let check = |live: bool, claimable: bool| {
+        let snapshot = renewal_ownership_snapshot();
+        let entry = snapshot["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .find(|item| item["accountId"] == json!("acc-claim"))
+            .expect("acc-claim");
+        assert_eq!(entry["live"], json!(live));
+        assert_eq!(entry["handoffClaimable"], json!(claimable));
+        assert_eq!(
+            crate::modules::refresh::adopt_plaintext_live_credentials(&account).is_some(),
+            claimable,
+            "快照必须与 adopt_plaintext_live_credentials 同真假"
+        );
+    };
+
+    check(false, false);
+
+    write_live_auth("not-json");
+    check(false, false);
+
+    write_live_auth(&live_auth_body(
+        "uid-other",
+        json!("at-other"),
+        json!("rt-other"),
+    ));
+    check(false, false);
+
+    write_live_auth(&live_auth_body(
+        "uid-acc-claim",
+        json!({ "$wbEncrypted": true, "envelope": "AA==" }),
+        json!({ "$wbEncrypted": true, "envelope": "BB==" }),
+    ));
+    check(true, false);
+
+    write_live_auth(&live_auth_body(
+        "uid-acc-claim",
+        json!("at-live"),
+        json!({ "$wbEncrypted": true, "envelope": "rt-envelope" }),
+    ));
+    check(true, true);
+
+    write_live_auth(&live_auth_body(
+        "uid-acc-claim",
+        json!("at-live"),
+        json!("rt-live"),
+    ));
+    check(true, true);
+
+    write_live_auth(
+        &serde_json::to_string(&json!({
+            "account": {"uid": "uid-acc-claim"},
+            "auth": {}
+        }))
+        .expect("序列化缺 token 的 live 文件"),
+    );
+    check(true, false);
+
+    // 只读角色、revoked 都不改这个布尔：快照只回答「live 明文能不能 adopt」。
+    store::write_renewal_role(RenewalRole::ReadOnly).expect("写只读角色");
+    write_live_auth(&live_auth_body(
+        "uid-acc-claim",
+        json!("at-live"),
+        json!("rt-live"),
+    ));
+    {
+        let snapshot = renewal_ownership_snapshot();
+        let entry = snapshot["accounts"][0].clone();
+        assert_eq!(snapshot["role"], json!("readonly"));
+        assert_eq!(entry["allowed"], json!(false));
+        assert_eq!(entry["handoffClaimable"], json!(true));
+        assert!(crate::modules::refresh::adopt_plaintext_live_credentials(&account).is_some());
+    }
+
+    store::write_renewal_role(RenewalRole::Primary).expect("写回主机");
+    seed(&account, OwnerState::Revoked, 1, "");
+    {
+        let entry = renewal_ownership_snapshot()["accounts"][0].clone();
+        assert_eq!(entry["owner"], json!("revoked"));
+        assert_eq!(entry["handoffClaimable"], json!(true));
+    }
+}
+
+fn live_auth_path() -> std::path::PathBuf {
+    crate::modules::variant::WbVariant::Cn.auth_file_path()
+}
+
+fn write_live_auth(body: &str) {
+    let path = live_auth_path();
+    std::fs::create_dir_all(path.parent().expect("认证文件有父目录")).expect("创建认证目录");
+    std::fs::write(&path, body).expect("写 live 认证文件");
+}
+
+fn live_auth_body(uid: &str, access_token: Value, refresh_token: Value) -> String {
+    serde_json::to_string(&json!({
+        "account": {"uid": uid},
+        "auth": {
+            "accessToken": access_token,
+            "refreshToken": refresh_token,
+        }
+    }))
+    .expect("序列化 live 认证文件")
+}

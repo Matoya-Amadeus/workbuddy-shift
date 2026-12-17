@@ -1131,8 +1131,9 @@ pub fn renewal_ownership_snapshot() -> Value {
     let owner_file = store::read_owner_file();
     let accounts = crate::modules::account::load_accounts();
     // 每个档位只读一次客户端 live：逐账号读会把同一个文件读 N 遍，也会让「A 看到的 live
-    // 与 B 看到的 live」不是同一时刻。live 只用于界面区分「客户端正在用的账号」与
-    // 「切走后需要恢复的账号」，不参与闸门判定。
+    // 与 B 看到的 live」不是同一时刻。这份根只用于两件只读投影，不参与闸门判定：
+    // `live`（界面区分「正在使用」与「切走后待恢复」）和 `handoffClaimable`
+    // （与 adopt 同一放行条件，见下方）。
     let mut live_by_variant: std::collections::HashMap<&'static str, Option<Value>> =
         std::collections::HashMap::new();
     let entries: Vec<Value> = accounts
@@ -1145,7 +1146,16 @@ pub fn renewal_ownership_snapshot() -> Value {
             let live = live_root
                 .as_ref()
                 .is_some_and(|root| crate::modules::auth_file::same_account(account, root));
-            snapshot_entry(account, &role, &owner_file, live)
+            // `handoffClaimable` 与 `adopt_plaintext_live_credentials` 同真假：
+            // live 同账号 + 明文 access token 且非信封。不看角色 / owner / 客户端进程
+            // （只读、已吊销、进程未退出由 `claim_shift_handoff` 另拒）。
+            // 文件缺失或损坏时 `read_auth_file` 收成 None（与 adopt 读不出文件同为 false）；
+            // 身份不符、信封、取不到 access token 由同一份判定函数返回 false。
+            // 每档位仍只读一次 live 文件。
+            let handoff_claimable = live_root.as_ref().is_some_and(|root| {
+                crate::modules::refresh::live_root_has_plaintext_credentials(account, root)
+            });
+            snapshot_entry(account, &role, &owner_file, live, handoff_claimable)
         })
         .collect();
     json!({
@@ -1162,6 +1172,7 @@ fn snapshot_entry(
     role: &RoleSnapshot,
     owner_file: &OwnerFileState,
     live: bool,
+    handoff_claimable: bool,
 ) -> Value {
     let identity = store::account_key(account).unwrap_or_default();
     let record = match owner_file {
@@ -1206,6 +1217,9 @@ fn snapshot_entry(
         "handoffAvailable": handoff_available,
         // 客户端当前 live 的就是这个账号（界面据此区分「正在使用」与「切走后待恢复」）。
         "live": live,
+        // 当前能否安全交接。口径见 `renewal_ownership_snapshot`：只表示 live 明文可 adopt，
+        // 不表示角色允许、owner 允许、或官方客户端已经退出。旧前端不认识这个键，忽略即可。
+        "handoffClaimable": handoff_claimable,
         "updatedAt": updated_at,
         "updatedBy": updated_by,
         "rtJtiPrefix": rt_jti_prefix,
