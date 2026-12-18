@@ -431,3 +431,70 @@ describe("renewalActionQueue（逐个处理队列）", () => {
     ]);
   });
 });
+
+describe("handoffClaimable（issue #113）", () => {
+  const relogin = "重新登录（OAuth）";
+  const claim = "尝试安全交接";
+  const queueOf = (item: ReturnType<typeof entry>) =>
+    renewalActionQueue(
+      "primary",
+      [{ id: "a", credentialKind: "plain" }],
+      ownershipMap(snapshot([item])),
+    );
+
+  it("账号库明文 + live 不可交接：卡片和队列都给 OAuth，且不说成不是当前登录账号", () => {
+    for (const owner of ["unknown", "handoff_pending"] as const) {
+      const item = entry("a", owner, false, { live: true, handoffClaimable: false });
+      const badge = cardRenewalBadge("primary", item, "plain");
+      expect(badge?.action, owner).toBe("relogin");
+      expect(badge?.actionLabel, owner).toBe(relogin);
+      expect(badge?.actionLabel, owner).not.toBe(claim);
+      expect(badge?.recovery, owner).toContain("安全交接不会成功");
+      expect(badge?.recovery, owner).not.toContain("不是");
+      expect(queueOf(item), owner).toEqual([{ accountId: "a", action: "relogin" }]);
+    }
+  });
+
+  it("可交接时仍是尝试安全交接（不再用账号库的信封标记推翻后端）", () => {
+    for (const owner of ["unknown", "handoff_pending"] as const) {
+      const badge = cardRenewalBadge(
+        "primary",
+        entry("a", owner, false, { live: true, handoffClaimable: true }),
+        "envelope",
+      );
+      expect(badge?.action, owner).toBe("claim");
+      expect(badge?.actionLabel, owner).toBe(claim);
+    }
+  });
+
+  it("交接失败后读回不可交接：判失败，卡片和队列回退为重新登录", () => {
+    const before = entry("a", "unknown", false, { live: true, handoffClaimable: true });
+    expect(cardRenewalBadge("primary", before, "plain")?.actionLabel).toBe(claim);
+    const message = "无法从官方客户端认证文件验证新的明文凭据";
+    const after = entry("a", "handoff_pending", false, { live: true, handoffClaimable: false });
+    expect(handoffOutcome(after, message)).toEqual({ kind: "failure", message });
+    expect(cardRenewalBadge("primary", after, "plain")?.actionLabel).toBe(relogin);
+    expect(queueOf(after)).toEqual([{ accountId: "a", action: "relogin" }]);
+  });
+
+  it("交接失败但读回仍可交接（例如客户端进程还在）：按钮保持尝试安全交接", () => {
+    const still = entry("a", "unknown", false, { live: true, handoffClaimable: true });
+    expect(handoffOutcome(still, "官方客户端仍在运行")).toEqual({
+      kind: "failure",
+      message: "官方客户端仍在运行",
+    });
+    expect(cardRenewalBadge("primary", still, "plain")?.actionLabel).toBe(claim);
+  });
+
+  it("旧快照没有 handoffClaimable：仍按 live + 账号库凭据形态回退", () => {
+    expect(
+      cardRenewalBadge("primary", entry("a", "unknown", false, { live: true }), "plain")?.action,
+    ).toBe("claim");
+    expect(
+      cardRenewalBadge("primary", entry("a", "unknown", false, { live: true }), "envelope")?.action,
+    ).toBe("relogin");
+    const notLive = cardRenewalBadge("primary", entry("a", "handoff_pending", false), "plain");
+    expect(notLive?.action).toBe("relogin");
+    expect(notLive?.recovery).toContain("只能交接");
+  });
+});

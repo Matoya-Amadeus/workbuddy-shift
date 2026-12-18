@@ -84,6 +84,14 @@ export interface RenewalAccountOwnership {
    * 不该显示成故障、更不该给「重新登录」按钮。
    */
   live?: boolean;
+  /**
+   * 当前能否安全交接（与 core `adopt_plaintext_live_credentials` 同源）。
+   *
+   * `true` = 官方客户端 live 认证文件就是这个账号，且 access token 是明文、不是加密信封。
+   * 不表示设备角色允许、owner 允许、或官方客户端进程已经退出——那些仍由交接接口另判。
+   * 旧后端不下发该字段（`undefined`）：前端退回「`live` + 账号库 `credentialKind`」的旧判据。
+   */
+  handoffClaimable?: boolean;
   updatedAt: number | null;
   updatedBy: string | null;
   /** RT 指纹短前缀（8 位，仅诊断；永不输出完整指纹/令牌）。 */
