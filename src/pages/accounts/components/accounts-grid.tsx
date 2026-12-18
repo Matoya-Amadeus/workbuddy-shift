@@ -117,6 +117,7 @@ export function AccountsGrid({
     credentialConfig,
     checkinAvailable,
     checkinMap,
+    checkinInfoMap,
     autoCheckinSettled,
     excludedCheckinIds,
     autoTravelEnabled,
@@ -250,6 +251,7 @@ export function AccountsGrid({
                 onRefresh={canRefresh ? page.onRefresh : undefined}
                 onRelogin={page.setReloginTarget}
                 todayCheckedIn={checkinMap[account.id]}
+                todayCheckin={checkinInfoMap[account.id]}
                 autoCheckinAllowed={checkinAvailable && autoCheckinSettled ? !excludedCheckinIds.has(account.id) : undefined}
                 travelStatus={autoTravelEnabled ? travelMap[account.id] : undefined}
                 rateLimits={rateLimitEnabled ? rateLimitMap[account.id] : undefined}

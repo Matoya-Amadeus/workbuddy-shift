@@ -82,8 +82,7 @@ pub async fn checkin_account(account: &Value) -> Value {
         Ok(None) => return json!({"result": "error", "error": "该账号正在签到，请稍后再试"}),
         Err(error) => return json!({"result": "error", "error": error}),
     };
-    // 国际版没有签到接口：自动周期、一键签到与单账号签到的公开入口都在这里汇聚，
-    // 统一短路以确保不向任何签到接口发起请求。
+    // 档位能力兜底（两档都支持签到，保留判定防将来新增档位误发请求）。
     if !variant_of(account).supports_checkin() {
         return json!({"result": "skipped", "reason": "unsupported_variant"});
     }
@@ -99,7 +98,12 @@ pub async fn checkin_account(account: &Value) -> Value {
     let variant = variant_of(&acc).as_str();
     let (status, acc) = get_checkin_status_with_account(acc).await;
     match decide_from_status(&status) {
-        StatusDecision::Already => return json!({"result": "already"}),
+        StatusDecision::Already => {
+            // 已签到也带上状态里的累计天数 / 阶梯进度，供卡片与结果提示展示。
+            let mut out = json!({"result": "already"});
+            copy_activity_fields(&mut out, &status);
+            return out;
+        }
         StatusDecision::Error(error) => {
             return json!({"result": "error", "error": error});
         }
@@ -152,7 +156,12 @@ pub async fn checkin_account(account: &Value) -> Value {
         entry_map["error"] = json!(e);
     }
     add_checkin_log(&entry_map);
-    json!({"result": result, "error": error})
+    let mut out = json!({"result": result, "error": error});
+    if result != "error" {
+        // 领取成功 / 已签：把本次积分与累计天数回执带给前端（用于结果提示与进度刷新）。
+        copy_activity_fields(&mut out, &res);
+    }
+    out
 }
 
 /// 只匹配稳定 id，不以昵称或邮箱排除其它账号。
@@ -164,8 +173,20 @@ pub(super) fn auto_checkin_excluded(account: &Value, cfg: &Value) -> bool {
     })
 }
 
+/// 档位是否参与**自动**签到轮次：国内版始终参与；国际版由独立开关 `ai_enabled` 控制，
+/// 默认关闭（缺省按 false 处理），只有用户显式打开后才进入自动周期与今日待签进度。
+pub(super) fn auto_checkin_variant_enabled(variant: WbVariant, cfg: &Value) -> bool {
+    match variant {
+        WbVariant::Cn => true,
+        WbVariant::Ai => cfg.get("ai_enabled").and_then(Value::as_bool) == Some(true),
+    }
+}
+
 pub(super) fn allows_auto_checkin(account: &Value, cfg: &Value) -> bool {
-    variant_of(account).supports_checkin() && !auto_checkin_excluded(account, cfg)
+    let variant = variant_of(account);
+    variant.supports_checkin()
+        && auto_checkin_variant_enabled(variant, cfg)
+        && !auto_checkin_excluded(account, cfg)
 }
 
 /// 在执行异步操作前检查偏好：被排除时不 poll future，因此不会查询、刷新 token 或提交。
@@ -316,9 +337,10 @@ pub fn all_accounts_checked_in_today() -> CheckinProgress {
 
 /// 判定「今天应签账号的签到进度」。
 ///
-/// 只有允许自动签到的账号（见 `allows_auto_checkin`）参与判定：国际版没有签到接口，
-/// 关闭自动签到的账号也不会产生签到日志，若把它们算进来，托盘会永远显示「可签到」。
-/// 有账号但没有任何账号需要签到（例如只装了国际版、或全部关闭自动签到）时
+/// 只有允许自动签到的账号（见 `allows_auto_checkin`）参与判定：关闭自动签到的账号
+/// 不会产生签到日志，若把它们算进来，托盘会永远显示「可签到」。国际版账号同样受
+/// 独立开关 `ai_enabled` 控制（默认不参与）。有账号但没有任何账号需要签到
+/// （例如只装了国际版且未打开国际版自动签到、或全部关闭自动签到）时
 /// `total = 0` 且 `accounts > 0`；账号库为空时两者都是 0，调用方按未签到保留
 /// 「一键签到」入口。
 pub fn accounts_checked_in_today(
@@ -366,8 +388,8 @@ pub fn accounts_checked_in_today(
 ///
 /// `variant = None` 覆盖全部档位（设置页与托盘「立即签到」语义）；
 /// 显式传入时只处理该档位（账号页按当前档位触发，避免跨档位误签到）。
-/// 无论哪种取值，都只处理支持签到的档位：国际版没有签到接口，绝不发起请求；
-/// 关闭自动签到的账号同样跳过，并逐账号返回 skipped 原因。
+/// 两档位都参与手动批量签到（国际版自动签到开关不影响手动点击）；关闭自动签到的
+/// 账号（`excluded_account_ids`）仍会跳过，并逐账号返回 skipped 原因。
 ///
 /// `respect_window` 只由账号页「刷新并签到」传 `true`：窗口生效且当前不在
 /// `[start, end)` 内时整轮跳过（逐账号 `skipped` / `outside_checkin_window`，
@@ -402,6 +424,10 @@ pub(super) async fn checkin_all_rows(accounts: Vec<Value>, cfg: &Value) -> Vec<V
             "result": r.get("result").cloned().unwrap_or(Value::Null),
             "error": r.get("error").cloned().unwrap_or(Value::Null),
         });
+        // 成功 / 已签把积分与累计天数透传给批量结果（设置页一键签到提示可用）。
+        if r.get("result").and_then(Value::as_str) != Some("error") {
+            copy_activity_fields(&mut row, &r);
+        }
         if r.get("inactive").and_then(Value::as_bool) == Some(true) {
             row["inactive"] = json!(true);
         }

@@ -11,11 +11,13 @@ import {
 
 import { Badge } from "@/components/ui/badge";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { formatCheckinProgress } from "@/lib/checkin-progress";
 import { cn } from "@/lib/utils";
 import type {
   AccountMark,
   AccountMeta,
   CheckinConfig,
+  CheckinSnapshot,
   CredentialConfig,
   RateLimitBorrowed,
   RateLimitEntry,
@@ -83,6 +85,7 @@ export function AccountStatusChips({
   /** 续期状态的**纯信息**形态（ISS-08）：标题行 chip，tooltip 承载原因/恢复说明。 */
   renewalStatus,
   todayCheckedIn,
+  checkinInfo,
   travelStatus,
 }: {
   account: AccountMeta;
@@ -111,9 +114,14 @@ export function AccountStatusChips({
    */
   renewalStatus?: RenewalStatusInfo | null;
   todayCheckedIn?: boolean;
+  /** 今日签到快照（#119）：tooltip 里展示本月累计天数与 3/7/14 天阶梯进度。 */
+  checkinInfo?: CheckinSnapshot;
   travelStatus?: TravelStatus;
 }) {
   const chips: StatusChipDescriptor[] = [];
+  const checkinProgress = formatCheckinProgress(checkinInfo);
+  const checkinTooltip = (base: string) =>
+    checkinProgress ? `${base}；${checkinProgress}` : base;
 
   // 1）用户标记（R5-04）：永远排在状态区首位，且钉住不被 `+N` 收起。
   //    已过期的标记在这里被过滤掉（`activeMark`），但记录仍保留在账号库里。
@@ -148,7 +156,9 @@ export function AccountStatusChips({
       node: statusIconChip({
         icon: <CalendarOff className="size-3.5" />,
         label: "自动签到已关闭",
-        tooltip: `${todayCheckedIn === undefined ? "" : todayCheckedIn ? "今日已签到。" : "今日未签到。"}该账号已关闭自动签到，刷新时也会忽略，仍可手动签到`,
+        tooltip: checkinTooltip(
+          `${todayCheckedIn === undefined ? "" : todayCheckedIn ? "今日已签到。" : "今日未签到。"}该账号已关闭自动签到，刷新时也会忽略，仍可手动签到`,
+        ),
         variant: "secondary",
       }),
     });
@@ -165,7 +175,7 @@ export function AccountStatusChips({
             node: statusIconChip({
               icon: <CalendarCheck2 className="size-3.5" />,
               label: "今日已签到",
-              tooltip: "今日已签到",
+              tooltip: checkinTooltip("今日已签到"),
               variant: "success",
             }),
           }
@@ -176,7 +186,7 @@ export function AccountStatusChips({
             node: statusIconChip({
               icon: <CalendarDays className="size-3.5" />,
               label: "今日未签到",
-              tooltip: "今日未签到",
+              tooltip: checkinTooltip("今日未签到"),
               variant: "secondary",
             }),
           },

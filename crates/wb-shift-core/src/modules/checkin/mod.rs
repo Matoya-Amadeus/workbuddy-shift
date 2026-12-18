@@ -4,9 +4,10 @@
 //! `checkin_account` / `run_checkin_cycle` / `_checkin_request` /
 //! `_is_unauthorized`。
 //!
-//! 档位策略：签到仅国内版可用（`WbVariant::supports_checkin`）。国际版没有签到
-//! 接口，自动周期、一键签到与单账号签到都在发请求前统一跳过，绝不发起任何请求；
-//! 下游的 inactive / statusUnsupported 判定保留为防御，不依赖它们拦截国际版。
+//! 档位策略：两档都支持签到（`WbVariant::supports_checkin`）。国际版与国内版是
+//! 同一族 billing 接口（`checkin-activity-status` / `daily-checkin`），状态与领取的
+//! 候选路径由 `variant.billing_paths` 给出。国际版的**自动签到**另由配置 `ai_enabled`
+//! 独立开关控制，默认关闭（不参与自动周期与今日待签进度）；手动签到与状态查询不受限。
 //!
 //! 时间段（`checkin_start` / `checkin_end`，本地时区）：每个账号每天在窗口内按
 //! (本地日期, 账号 id) 确定性抽一个目标分钟；只有到点未办的账号才发请求，未到点整轮
@@ -77,4 +78,5 @@ mod tests {
     include!("tests/window.rs");
     include!("tests/cycle.rs");
     include!("tests/missing_credentials.rs");
+    include!("tests/ai_checkin.rs");
 }

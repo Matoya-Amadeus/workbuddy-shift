@@ -474,21 +474,19 @@ export function AccountListToolbar({
                 ? "演示模式下不可操作"
                 : variant === "cn"
                   ? "刷新积分，并顺带签到与更新旅行状态；不改登录凭据"
-                  : "刷新积分与到期情况；国际版没有签到接口，不会签到"}
+                  : "刷新积分，并顺带签到；不改登录凭据"}
             </TooltipContent>
           </Tooltip>
           {/*
-            「仅刷新积分」次级动作（ISS-05，issue #95）：仅国内版出现；独立小箭头按钮，
-            不是 split button —— 窄屏只多一个图标位。菜单项不触发签到，忙态只看积分在途，
-            签到整轮进行中这个入口仍然可点（判据在 `RefreshOnlyMenu`，那里有详细说明）。
+            「仅刷新积分」次级动作（ISS-05，issue #95）：两档都出现（#119 起国际版也支持签到，
+            主按钮同样会顺带签到）；独立小箭头按钮，不是 split button —— 窄屏只多一个图标位。
+            菜单项不触发签到，忙态只看积分在途，签到整轮进行中这个入口仍然可点。
           */}
-          {variant === "cn" && (
-            <RefreshOnlyMenu
-              variant={variant}
-              disabled={refreshDisabled || creditsRefreshing}
-              onSelect={onRefreshOnly}
-            />
-          )}
+          <RefreshOnlyMenu
+            variant={variant}
+            disabled={refreshDisabled || creditsRefreshing}
+            onSelect={onRefreshOnly}
+          />
         </div>
       </TooltipProvider>
     </div>

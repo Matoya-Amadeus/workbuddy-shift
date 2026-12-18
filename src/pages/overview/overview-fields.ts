@@ -351,19 +351,12 @@ export function creditDisplay(
   };
 }
 
-/** 第二行的「今日签到」段：国内版给「已签 / 未签 / —」，国际版恒「—」并说明无此能力。 */
+/** 第二行的「今日签到」段：两档都支持签到（#119 起国际版已支持），给出「已签 / 未签 / —」。 */
 export function checkinSegment(
-  account: AccountMeta,
+  _account: AccountMeta,
   checkedIn: boolean | undefined,
-  travel: TravelStatus | undefined,
+  _travel: TravelStatus | undefined,
 ): CheckinSegment {
-  if (accountVariant(account) === "ai") {
-    return {
-      text: EMPTY_TEXT,
-      tone: "muted",
-      title: `国际版没有签到 / 旅行接口（今日旅行${travel ? "状态未知" : "不做查询"}）`,
-    };
-  }
   if (checkedIn === true) return { text: "已签", tone: "ok", title: "今日已签到" };
   if (checkedIn === false) return { text: "未签", tone: "muted", title: "今日未签到" };
   return { text: EMPTY_TEXT, tone: "muted", title: "签到状态还没查到" };

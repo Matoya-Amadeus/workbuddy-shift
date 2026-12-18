@@ -157,32 +157,8 @@
         ));
     }
 
-    /// 国际版不调用国内版专有的状态接口；国内版保持两次尝试的顺序。
-    #[tokio::test]
-    async fn ai_account_does_not_call_cn_status_endpoints() {
-        let ai = json!({"id": "ai-1", "uid": "u-1", "variant": "ai"});
-        let status = get_checkin_status(&ai).await;
-        assert_eq!(status["ok"], false);
-        assert_eq!(status["statusUnsupported"], true);
-        assert!(status.get("raw").is_none());
-        // 没有产生任何状态查询响应（未发请求）。
-        assert!(status.get("todayCheckedIn").is_none());
-    }
-
-    /// 国际版没有签到接口：入口即跳过，绝不发起任何请求。
-    ///
-    /// 守卫位于 `load_checkin_config` / `ensure_fresh_token` / 状态查询之前，
-    /// 因此这里既不会触发 token 刷新，也不会触碰任何签到接口。
-    #[tokio::test]
-    async fn ai_account_checkin_is_skipped_without_requests() {
-        let ai = json!({"id": "ai-skip-checkin", "uid": "u-ai", "variant": "ai"});
-        let result = checkin_account(&ai).await;
-        assert_eq!(result["result"], "skipped");
-        assert_eq!(result["reason"], "unsupported_variant");
-        // 不伪装成成功、失败或 inactive。
-        assert!(result.get("error").is_none());
-        assert!(result.get("inactive").is_none());
-    }
+    // （国际版签到相关用例已迁至 `tests/ai_checkin.rs`：两档都支持签到，国际版自动签到
+    // 由独立开关 `ai_enabled` 控制，默认关。）
 
     /// 状态成功响应解析保持原有结构（国内版零回归）。
     #[test]

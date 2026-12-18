@@ -93,11 +93,11 @@ describe("refreshActionCopy：刷新按钮的两档文案", () => {
     });
   });
 
-  it("国际版：刷新积分 / 积分已刷新，无次级动作文案", () => {
+  it("国际版（#119 起签到已支持）：与国内版一致，也有签到与仅刷新积分次级动作", () => {
     expect(refreshActionCopy("ai")).toEqual({
-      visibleLabel: "刷新积分",
-      successTitle: "积分已刷新",
-      refreshOnlyLabel: "",
+      visibleLabel: "签到并刷新",
+      successTitle: "已签到并刷新",
+      refreshOnlyLabel: "仅刷新积分",
       creditsDoneTitle: "积分已刷新",
     });
   });

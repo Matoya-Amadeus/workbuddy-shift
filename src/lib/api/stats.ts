@@ -37,6 +37,18 @@ export async function getCheckinStatus(accountId: string): Promise<{
   raw?: unknown;
   /** 该行所属档位（档位取账号自身）；缺省按国内版处理。 */
   variant?: WbVariant;
+  /** 签到活动进度（累计/连续天数、阶梯奖励；两档通用，国内版旧响应可能缺省）。 */
+  active?: boolean;
+  dailyCredit?: number;
+  todayCredit?: number;
+  totalCredits?: number;
+  cumulativeDays?: number;
+  streakDays?: number;
+  bonusCredit?: number;
+  tomorrowCredit?: number;
+  milestones?: import("../types").CheckinMilestone[];
+  startTime?: string;
+  endTime?: string;
 }> {
   // 两个宿主都只查询目标账号；Web 端不再为每个账号重复请求整份列表。
   return call("get_checkin_status", { accountId });
@@ -151,7 +163,18 @@ export function checkin(accountId: string): Promise<CheckinResult> {
  * 与改造前等价（改造前账号库里只有国内版账号）。
  */
 export function checkinAll(variant?: WbVariant, respectWindow?: boolean): Promise<{
-  accounts: { accountId: string; email: string; result: string; error?: string; inactive?: boolean; reason?: string }[];
+  accounts: {
+    accountId: string;
+    email: string;
+    result: string;
+    error?: string;
+    inactive?: boolean;
+    reason?: string;
+    credit?: number;
+    bonusCredit?: number;
+    cumulativeDays?: number;
+    streakDays?: number;
+  }[];
   status?: string;
   reason?: string;
 }> {

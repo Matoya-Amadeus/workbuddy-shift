@@ -1,5 +1,59 @@
 import * as api from "@/lib/api";
-import type { TravelStatus } from "@/lib/types";
+import type { CheckinMilestone, CheckinSnapshot, TravelStatus } from "@/lib/types";
+
+export type { CheckinSnapshot } from "@/lib/types";
+
+/** 把状态回包转成快照（只保留已知字段）；回包缺 `todayCheckedIn` 时返回 null。 */
+export function toCheckinSnapshot(res: Awaited<ReturnType<typeof api.getCheckinStatus>>): CheckinSnapshot | null {
+  if (!res.ok || typeof res.todayCheckedIn !== "boolean") return null;
+  const snapshot: CheckinSnapshot = { todayCheckedIn: res.todayCheckedIn };
+  if (res.active !== undefined) snapshot.active = res.active;
+  if (res.dailyCredit !== undefined) snapshot.dailyCredit = res.dailyCredit;
+  if (res.todayCredit !== undefined) snapshot.todayCredit = res.todayCredit;
+  if (res.totalCredits !== undefined) snapshot.totalCredits = res.totalCredits;
+  if (res.cumulativeDays !== undefined) snapshot.cumulativeDays = res.cumulativeDays;
+  if (res.streakDays !== undefined) snapshot.streakDays = res.streakDays;
+  if (res.bonusCredit !== undefined) snapshot.bonusCredit = res.bonusCredit;
+  if (res.tomorrowCredit !== undefined) snapshot.tomorrowCredit = res.tomorrowCredit;
+  if (Array.isArray(res.milestones)) {
+    snapshot.milestones = res.milestones.filter(
+      (item): item is CheckinMilestone =>
+        Boolean(item) && typeof item.days === "number" && typeof item.credit === "number"
+          && typeof item.claimed === "boolean",
+    );
+  }
+  if (res.startTime !== undefined) snapshot.startTime = res.startTime;
+  if (res.endTime !== undefined) snapshot.endTime = res.endTime;
+  return snapshot;
+}
+
+/**
+ * 并行查询各账号今日签到快照（两档都查）；失败/过期的账号不写入，由调用方保留原值。
+ *
+ * 每个账号独立 catch：单个账号接口失败不应让其余账号的签到状态一起丢失。
+ */
+export async function fetchTodayCheckinInfoMap(
+  accountIds: string[],
+  isStale?: () => boolean,
+): Promise<Record<string, CheckinSnapshot>> {
+  const entries = await Promise.all(
+    accountIds.map(async (id) => {
+      try {
+        const res = await api.getCheckinStatus(id);
+        if (isStale?.()) return null;
+        const snapshot = toCheckinSnapshot(res);
+        return snapshot ? ([id, snapshot] as const) : null;
+      } catch {
+        return null;
+      }
+    }),
+  );
+  const next: Record<string, CheckinSnapshot> = {};
+  for (const entry of entries) {
+    if (entry) next[entry[0]] = entry[1];
+  }
+  return next;
+}
 
 /**
  * 并行查询今日签到；失败/过期的账号不写入，由调用方保留原值。
@@ -10,20 +64,10 @@ export async function fetchTodayCheckinMap(
   accountIds: string[],
   isStale?: () => boolean,
 ): Promise<Record<string, boolean>> {
-  const entries = await Promise.all(
-    accountIds.map(async (id) => {
-      try {
-        const res = await api.getCheckinStatus(id);
-        if (isStale?.() || !res.ok || typeof res.todayCheckedIn !== "boolean") return null;
-        return [id, res.todayCheckedIn] as const;
-      } catch {
-        return null;
-      }
-    }),
-  );
+  const info = await fetchTodayCheckinInfoMap(accountIds, isStale);
   const next: Record<string, boolean> = {};
-  for (const entry of entries) {
-    if (entry) next[entry[0]] = entry[1];
+  for (const [id, snapshot] of Object.entries(info)) {
+    next[id] = snapshot.todayCheckedIn;
   }
   return next;
 }

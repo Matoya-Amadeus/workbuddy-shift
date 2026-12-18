@@ -90,6 +90,9 @@ pub(crate) fn legacy_default_checkin_config() -> Value {
 pub(crate) fn checkin_config_with_enabled(enabled: bool) -> Value {
     json!({
         "enabled": enabled,
+        // 国际版自动签到独立开关：默认关闭，只有用户显式打开后才参与自动轮次。
+        // 手动签到、状态查询与总览展示不受它限制。
+        "ai_enabled": false,
         "excluded_account_ids": [],
         KEEPALIVE_EXCLUDED_ACCOUNT_IDS_FIELD: [],
         "checkin_start": "",
@@ -151,6 +154,10 @@ pub(crate) fn apply_checkin_config(merged: &mut Value, input: &Value) {
     };
     if let Some(enabled) = map.get("enabled").and_then(Value::as_bool) {
         merged["enabled"] = json!(enabled);
+    }
+    // 国际版自动签到独立开关（默认关）：只认真正的布尔值，其它类型按「没有这个字段」处理。
+    if let Some(ai_enabled) = map.get("ai_enabled").and_then(Value::as_bool) {
+        merged["ai_enabled"] = json!(ai_enabled);
     }
     // 仅用稳定账号 id 排除自动签到；忽略无效项并去重，旧配置默认全部参与。
     apply_id_list(merged, input, "excluded_account_ids");

@@ -161,6 +161,7 @@ impl FieldKind {
 fn field_spec(key: &str) -> &'static [(&'static str, FieldKind)] {
     const CHECKIN: &[(&str, FieldKind)] = &[
         ("enabled", FieldKind::Bool),
+        ("ai_enabled", FieldKind::Bool),
         ("excluded_account_ids", FieldKind::TextList),
         ("keepalive_excluded_account_ids", FieldKind::TextList),
         ("checkin_start", FieldKind::Text),
@@ -308,7 +309,8 @@ fn normalized_for_write(key: &str, cfg: &Value, bundle_version: u64) -> Value {
 fn field_is_optional(name: &str) -> bool {
     matches!(
         name,
-        "keepalive_max_idle_hours"
+        "ai_enabled"
+            | "keepalive_max_idle_hours"
             | "keepalive_shard_days"
             | "keepalive_only_when_due"
             | "keepalive_jitter_min_ms"

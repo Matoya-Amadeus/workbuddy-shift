@@ -23,6 +23,7 @@ export function AccountCard(props: AccountCardProps) {
     rateLimits,
     rateLimitBorrowed,
     todayCheckedIn,
+    todayCheckin,
     travelStatus,
     vscodeExtActive,
     workbuddyActive,
@@ -69,6 +70,7 @@ export function AccountCard(props: AccountCardProps) {
               rateLimitBorrowed={rateLimitBorrowed}
               renewalStatus={props.renewalStatus}
               todayCheckedIn={todayCheckedIn}
+              checkinInfo={todayCheckin}
               travelStatus={travelStatus}
             />
           }

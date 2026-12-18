@@ -22,7 +22,8 @@ import { refreshAfterCredentialWrite, refreshWroteCredentials } from "../credent
 import { applyOAuthLoginSuccess } from "../oauth-login-success";
 import { useClientOpen } from "./use-client-open";
 import { useCredentialConfig } from "./use-credential-config";
-import { fetchTodayCheckinMap } from "../signals/fetch-maps";
+import { checkinResultDetail } from "@/lib/checkin-progress";
+import { fetchTodayCheckinInfoMap, type CheckinSnapshot } from "../signals/fetch-maps";
 import { useCheckinSignals } from "../signals/use-checkin-signals";
 import { useClientStatusSignals } from "../signals/use-client-status-signals";
 import { useRateLimitSignals } from "../signals/use-rate-limit-signals";
@@ -137,10 +138,11 @@ export function useAccountsPage() {
     [sort, setSort],
   );
 
-  const { checkinMap, setCheckinMap, excludedCheckinIds, autoCheckinSettled } = useCheckinSignals({
-    visibleAccounts,
-    checkinAvailable,
-  });
+  const { checkinMap, checkinInfoMap, setCheckinInfoMap, excludedCheckinIds, autoCheckinSettled } =
+    useCheckinSignals({
+      visibleAccounts,
+      checkinAvailable,
+    });
   const { travelMap, autoTravelEnabled, loadTravelMap } = useTravelSignals({
     visibleAccounts,
     travelAvailable,
@@ -185,7 +187,7 @@ export function useAccountsPage() {
     );
   }, [visibleAccounts, ensureCredits]);
 
-  /** 刷新按钮的可访问名：国内版会顺带签到，国际版没有签到接口只刷新积分。 */
+  /** 刷新按钮的可访问名：两档都会顺带签到（#119 起国际版签到已支持）。 */
   const refreshCreditsLabel = checkinAvailable
     ? "刷新全部账号积分并签到（仅在签到时间段内签到；忽略已关闭自动签到的账号）"
     : "刷新全部账号积分";
@@ -299,16 +301,32 @@ export function useAccountsPage() {
       const res = await api.checkin(account.id);
       const label =
         res.result === "success"
-          ? "签到成功"
+          ? typeof res.credit === "number"
+            ? `签到成功 +${res.credit} 积分`
+            : "签到成功"
           : res.result === "already"
             ? "今天已签到"
             : "签到失败";
-      const description = `${displayName(account)}${res.error ? `：${res.error}` : ""}`;
-      if (res.result === "error") toast.error(label, { description });
+      // 结果提示带本次积分（含阶梯奖励）与本月累计 / 阶梯进度（#119，字段全部来自回包）。
+      const description = checkinResultDetail(displayName(account), res);
+      if (res.result === "error" || res.result === "inactive") toast.error(label, { description });
       else toast.success(label, { description });
       // 手动签到已完成状态核验，直接使用回执，避免为已关闭账号再触发展示查询。
       if (res.result === "success" || res.result === "already") {
-        setCheckinMap((prev) => ({ ...prev, [account.id]: true }));
+        setCheckinInfoMap((prev) => {
+          const base = prev[account.id];
+          const next: CheckinSnapshot = { ...(base ?? { todayCheckedIn: true }), todayCheckedIn: true };
+          if (res.active !== undefined) next.active = res.active;
+          if (res.dailyCredit !== undefined) next.dailyCredit = res.dailyCredit;
+          if (res.todayCredit !== undefined) next.todayCredit = res.todayCredit;
+          if (res.totalCredits !== undefined) next.totalCredits = res.totalCredits;
+          if (res.cumulativeDays !== undefined) next.cumulativeDays = res.cumulativeDays;
+          if (res.streakDays !== undefined) next.streakDays = res.streakDays;
+          if (res.bonusCredit !== undefined) next.bonusCredit = res.bonusCredit;
+          if (res.tomorrowCredit !== undefined) next.tomorrowCredit = res.tomorrowCredit;
+          if (res.milestones !== undefined) next.milestones = res.milestones;
+          return { ...prev, [account.id]: next };
+        });
       }
       void fetchAll();
       // 签到成功/已签到会带来积分变动，force 刷新该账号积分
@@ -393,11 +411,11 @@ export function useAccountsPage() {
             notify = toast.info;
           }
           // 只重查实际处理过的账号状态；被跳过的账号本次未发请求，状态保持未知。
-          const next = await fetchTodayCheckinMap(
+          const next = await fetchTodayCheckinInfoMap(
             entries.filter((e) => e.result !== "skipped").map((e) => e.accountId),
           );
           if (Object.keys(next).length > 0) {
-            setCheckinMap((prev) => ({ ...prev, ...next }));
+            setCheckinInfoMap((prev) => ({ ...prev, ...next }));
           }
           // 签到**成功**会改积分：上面那轮并行刷新可能在签到落账前就回来了，
           // 这里只补刷真正签到成功的账号（`already` / 失败 / 跳过都不改积分）。
@@ -572,6 +590,8 @@ export function useAccountsPage() {
     sort,
     onSortChange,
     checkinMap,
+    /** 账号 id → 今日签到快照（含累计天数 / 阶梯奖励，卡片进度展示用）。 */
+    checkinInfoMap,
     excludedCheckinIds,
     autoCheckinSettled,
     travelMap,

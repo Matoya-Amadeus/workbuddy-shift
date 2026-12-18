@@ -542,13 +542,16 @@ describe("第二行三段", () => {
     expect(switched.lastUsed.clientText).toBe("VS Code 插件");
   });
 
-  it("今日签到：国内版已签 / 国际版「—」并说明无此能力", () => {
+  it("今日签到：两档都按真实状态显示（#119 起国际版签到已支持）", () => {
     const cn = buildOverviewRow(account("ii"), credit(), undefined, NOW, { checkinMap: { ii: true } });
-    const ai = buildOverviewRow(account("jj", { variant: "ai" }), credit(), undefined, NOW);
+    const ai = buildOverviewRow(account("jj", { variant: "ai" }), credit(), undefined, NOW, {
+      checkinMap: { jj: false },
+    });
     expect(cn.checkin.text).toBe("已签");
     expect(cn.checkin.tone).toBe("ok");
-    expect(ai.checkin.text).toBe("—");
-    expect(ai.checkin.title).toContain("国际版没有签到");
+    expect(ai.checkin.text).toBe("未签");
+    expect(ai.checkin.tone).toBe("muted");
+    expect(ai.checkin.title).toBe("今日未签到");
   });
 });
 

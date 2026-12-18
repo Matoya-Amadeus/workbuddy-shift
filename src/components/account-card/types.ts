@@ -4,6 +4,7 @@ import type { ToolId } from "@/lib/supported-tools";
 import type {
   AccountMeta,
   CheckinConfig,
+  CheckinSnapshot,
   CreditExpiry,
   CredentialConfig,
   RateLimitBorrowed,
@@ -30,6 +31,8 @@ export interface AccountCardProps {
   onShowMark?: (a: AccountMeta) => void;
   onSwitch?: (a: AccountMeta) => void;
   todayCheckedIn?: boolean;
+  /** 今日签到快照（含本月累计天数 / 阶梯奖励，#119）：chip tooltip 用于展示进度。 */
+  todayCheckin?: CheckinSnapshot;
   /** 单账号参与许可，独立于全局开关；undefined 表示配置尚未加载。 */
   autoCheckinAllowed?: boolean;
   /** 全局后台保活配置；未加载时不渲染闲置预警。 */

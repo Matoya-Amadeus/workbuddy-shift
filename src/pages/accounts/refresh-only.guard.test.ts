@@ -10,7 +10,7 @@ import { describe, expect, it } from "vitest";
  * 1. 主按钮默认点击仍然走签到（`onRefreshCredits` 仍调 `checkinAll`）；
  * 2. 「仅刷新积分」分支不碰签到：不调 `checkinAll`、不改 `checkinAllRunning`，只刷积分；
  * 3. 工具栏次级入口禁用只看积分在途（`creditsRefreshing`），不看签到忙态 `busy`，
- *    文案取自 `refreshActionCopy`，且仅国内版渲染；
+ *    文案取自 `refreshActionCopy`，两档均渲染（#119 起国际版也支持签到）；
  * 4. 主路径提示顺序：积分提示在 `creditsRun` 回来之后、签到整轮 notify 之前。
  */
 const PAGE_SOURCE = (
@@ -68,10 +68,11 @@ describe("ISS-05：仅刷新积分入口（源码级回归锁）", () => {
     expect(body).toContain("await creditsRun;");
   });
 
-  it("工具栏次级入口：禁用只看积分在途、不看 busy；文案取 copy；仅国内版渲染", () => {
-    const start = TOOLBAR_SOURCE.indexOf('{variant === "cn" && (');
+  it("工具栏次级入口：禁用只看积分在途、不看 busy；文案取 copy；两档均渲染", () => {
+    // #119 起国际版也支持签到，主按钮同样会顺带签到，次级动作不再限定国内版。
+    const start = TOOLBAR_SOURCE.indexOf("<RefreshOnlyMenu");
     expect(start).toBeGreaterThan(-1);
-    const end = TOOLBAR_SOURCE.indexOf("</div>", start);
+    const end = TOOLBAR_SOURCE.indexOf("/>", start);
     expect(end).toBeGreaterThan(start);
     const block = TOOLBAR_SOURCE.slice(start, end);
     // 次级按钮/菜单项的禁用表达式：只看刷新在途，签到整轮进行中仍可点。

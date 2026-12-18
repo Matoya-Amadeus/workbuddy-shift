@@ -161,6 +161,100 @@ async fn checkin_request(suffix: &str, mut account: Value) -> (Value, Value) {
     (last, account)
 }
 
+/// 从活动对象取数值字段：snake_case 优先，camelCase 兜底；数字字符串也认。
+fn data_int(data: &Value, snake: &str, camel: &str) -> Option<i64> {
+    let value = data.get(snake).or_else(|| data.get(camel))?;
+    if let Some(n) = value.as_i64() {
+        return Some(n);
+    }
+    if let Some(n) = value.as_f64() {
+        return n.is_finite().then_some(n as i64);
+    }
+    value
+        .as_str()
+        .and_then(|text| text.trim().parse::<i64>().ok())
+}
+
+fn data_bool(data: &Value, snake: &str, camel: &str) -> Option<bool> {
+    data.get(snake)
+        .or_else(|| data.get(camel))
+        .and_then(Value::as_bool)
+}
+
+fn data_text(data: &Value, snake: &str, camel: &str) -> Option<String> {
+    data.get(snake)
+        .or_else(|| data.get(camel))
+        .and_then(Value::as_str)
+        .map(|text| text.to_string())
+}
+
+/// 签到活动的阶梯奖励项：`[{days, type, credit, claimed}]`（国际版真实抓包结构）。
+///
+/// 只保留能解析出 `days` 的项，统一成 camelCase；空数组保留为 `[]`，字段缺失返回 `None`。
+fn milestones_from_data(data: &Value) -> Option<Value> {
+    let items = data.get("milestones")?.as_array()?;
+    let mut rows = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(days) = data_int(item, "days", "days") else {
+            continue;
+        };
+        let mut row = json!({
+            "days": days,
+            "credit": data_int(item, "credit", "credit").unwrap_or(0),
+            "claimed": data_bool(item, "claimed", "claimed").unwrap_or(false),
+        });
+        if let Some(kind) = data_text(item, "type", "type") {
+            row["type"] = json!(kind);
+        }
+        rows.push(row);
+    }
+    Some(Value::Array(rows))
+}
+
+/// 把状态 / 领取响应里的活动字段按统一 camelCase 键写入 `target`（只写存在的字段）。
+///
+/// 覆盖：每日/今日/累计积分、累计/连续签到天数、本月奖励与明日预计、三档阶梯奖励
+/// （`milestones`）、活动起止时间、`is_streak_day`、`server_time` 等。国内版没有的字段
+/// 自动缺省，既有响应的 `ok` / `todayCheckedIn` / `raw` 结构保持不变。
+pub(super) fn copy_activity_fields(target: &mut Value, source: &Value) {
+    const INT_FIELDS: [(&str, &str, &str); 8] = [
+        ("credit", "credit", "credit"),
+        ("dailyCredit", "daily_credit", "dailyCredit"),
+        ("todayCredit", "today_credit", "todayCredit"),
+        ("totalCredits", "total_credits", "totalCredits"),
+        ("cumulativeDays", "cumulative_days", "cumulativeDays"),
+        ("streakDays", "streak_days", "streakDays"),
+        ("bonusCredit", "bonus_credit", "bonusCredit"),
+        ("tomorrowCredit", "tomorrow_credit", "tomorrowCredit"),
+    ];
+    for (key, snake, camel) in INT_FIELDS {
+        if let Some(value) = data_int(source, snake, camel) {
+            target[key] = json!(value);
+        }
+    }
+    for (key, snake, camel) in [
+        ("isStreakDay", "is_streak_day", "isStreakDay"),
+        ("todayCheckedIn", "today_checked_in", "todayCheckedIn"),
+        ("active", "active", "active"),
+    ] {
+        if let Some(value) = data_bool(source, snake, camel) {
+            target[key] = json!(value);
+        }
+    }
+    for (key, snake, camel) in [
+        ("startTime", "start_time", "startTime"),
+        ("endTime", "end_time", "endTime"),
+        ("serverTime", "server_time", "serverTime"),
+    ] {
+        if let Some(value) = data_text(source, snake, camel) {
+            target[key] = json!(value);
+        }
+    }
+    if let Some(value) = milestones_from_data(source) {
+        target["milestones"] = value;
+    }
+}
+
 /// 成功的状态响应 → 结果对象；非成功返回 None。
 pub(super) fn status_from_response(resp: &Value) -> Option<Value> {
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
@@ -168,56 +262,54 @@ pub(super) fn status_from_response(resp: &Value) -> Option<Value> {
         return None;
     }
     let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
-    Some(json!({
+    let today_checked_in = data_bool(&data, "today_checked_in", "todayCheckedIn").unwrap_or(false);
+    let mut out = json!({
         "ok": true,
-        "todayCheckedIn": data.get("today_checked_in")
-            .or_else(|| data.get("todayCheckedIn"))
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false),
+        "todayCheckedIn": today_checked_in,
         "raw": data,
-    }))
+    });
+    copy_activity_fields(&mut out, &data);
+    // `todayCheckedIn` 始终按实测字段回填（缺失时为 false，不因 copy 的缺省而消失）。
+    out["todayCheckedIn"] = json!(today_checked_in);
+    Some(out)
 }
 
 /// 查询签到状态（内部版，同时返回更新后的账号）；新接口 checkin-activity-status，
-/// 失败回退 checkin-status。
+/// 国内版失败回退 checkin-status；国际版与国内版共用 activity-status（实测同为
+/// `/v2/billing/meter/checkin-activity-status`，候选顺序由 `billing_paths` 提供）。
 pub(super) async fn get_checkin_status_with_account(account: Value) -> (Value, Value) {
-    if variant_of(&account) == WbVariant::Cn {
-        let (resp, account) = checkin_request("/checkin-activity-status", account).await;
-        if let Some(status) = status_from_response(&resp) {
-            return (status, account);
-        }
+    let variant = variant_of(&account);
+    let (resp, account) = checkin_request("/checkin-activity-status", account).await;
+    if let Some(status) = status_from_response(&resp) {
+        return (status, account);
+    }
+    if variant == WbVariant::Cn {
         let (resp2, account) = checkin_request("/checkin-status", account).await;
         if let Some(status) = status_from_response(&resp2) {
             return (status, account);
         }
         let code2 = resp2.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-        return (
-            json!({
-                "ok": false,
-                "error": resp2.get("message")
-                    .or_else(|| resp2.get("msg"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or(&format!("code={code2}"))
-                    .to_string(),
-            }),
-            account,
-        );
+        let error = resp2
+            .get("message")
+            .or_else(|| resp2.get("msg"))
+            .and_then(|v| v.as_str())
+            .map(|text| text.to_string())
+            .unwrap_or_else(|| format!("code={code2}"));
+        return (json!({ "ok": false, "error": error }), account);
     }
-    (
-        json!({
-            "ok": false,
-            "statusUnsupported": true,
-            "error": "该档位暂无签到状态接口",
-        }),
-        account,
-    )
+    let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+    let error = resp
+        .get("message")
+        .or_else(|| resp.get("msg"))
+        .and_then(|v| v.as_str())
+        .map(|text| text.to_string())
+        .unwrap_or_else(|| format!("code={code}"));
+    (json!({ "ok": false, "error": error }), account)
 }
 
-/// 查询签到状态：新接口 checkin-activity-status，失败回退 checkin-status。
+/// 查询签到状态：新接口 checkin-activity-status，国内版失败回退 checkin-status。
 ///
-/// `checkin-activity-status` / `checkin-status` 是**国内版专有**接口；国际版没有
-/// 对应实现（也没有签到本身）。因此国际版不发起任何请求，直接返回
-/// `statusUnsupported: true`；签到链路的其它入口在 `checkin_account` 处统一跳过。
+/// 两档位都可用（国际版与国内版是同一族 billing 接口）；国际版只查 activity-status。
 pub async fn get_checkin_status(account: &Value) -> Value {
     get_checkin_status_with_account(account.clone()).await.0
 }
@@ -243,33 +335,44 @@ pub(super) fn is_inactive_message(message: &str) -> bool {
 }
 
 /// 执行签到（内部版，同时返回更新后的账号）。
+///
+/// 成功回执按统一 camelCase 键带出 `credit` / `dailyCredit` / `bonusCredit` /
+/// `cumulativeDays` / `streakDays` / `isStreakDay` / `tomorrowCredit`（实测免费档：
+/// `credit=75` 含 `daily_credit=25` + 3 天档 `bonus_credit=50`），供前端结果提示与进度展示。
 pub(super) async fn perform_checkin_with_account(account: Value) -> (Value, Value) {
     let variant = variant_of(&account);
     let (resp, account) = checkin_request("/daily-checkin", account).await;
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-    if code == 0 || code == 200 {
-        return (
-            json!({"ok": true, "raw": resp.get("data").cloned().unwrap_or_else(|| json!({}))}),
-            account,
-        );
-    }
     let msg = resp
         .get("message")
         .or_else(|| resp.get("msg"))
         .and_then(|v| v.as_str())
-        .unwrap_or(&format!("code={code}"))
-        .to_string();
-    // 幂等业务码（已签到）保持既有 `already` 语义，两档位一致。
-    if msg.contains("已签到") || msg.to_lowercase().contains("repeat") {
+        .map(|text| text.to_string())
+        .unwrap_or_else(|| format!("code={code}"));
+    if code == 0 || code == 200 {
+        let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
+        let mut out = json!({"ok": true, "raw": data});
+        copy_activity_fields(&mut out, &data);
+        return (out, account);
+    }
+    // 失败词优先：「签到失败，已签到天数不足 7 天」这类提示里也含「已签到」，
+    // 必须先判为失败，不能按幂等已签处理。
+    let lower = msg.to_lowercase();
+    let has_failure_word = ["失败", "不足", "错误", "error", "failed", "invalid"]
+        .iter()
+        .any(|word| lower.contains(word));
+    // 幂等业务码（已签到）保持既有 `already` 语义，两档位一致：
+    // 国际版实测为 HTTP 400 + code 10001「今天已签到，请明天再来」。
+    if !has_failure_word && (code == 10001 || msg.contains("已签到") || lower.contains("repeat"))
+    {
         return (
             json!({"ok": true, "already": true, "message": msg}),
             account,
         );
     }
     // 国际版「功能未开启 / 未开放 / 已过期 / inactive」= 该档位未开放签到，
-    // 归类为新增结果 `inactive`：绝不伪造成 success。仅对国际版生效，
-    // 国内版保持既有 error 归类（零回归）。
-    if variant == WbVariant::Ai && is_inactive_message(&msg) {
+    // 归类为结果 `inactive`：绝不伪造成 success。仅对国际版生效，国内版保持既有 error 归类。
+    if variant == WbVariant::Ai && !has_failure_word && is_inactive_message(&msg) {
         return (
             json!({"ok": false, "inactive": true, "message": msg}),
             account,

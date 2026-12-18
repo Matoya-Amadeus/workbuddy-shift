@@ -47,9 +47,14 @@ export function variantSupportsTravel(variant: WbVariant): boolean {
   return variant !== "ai";
 }
 
-/** 自动签到仅国内版开放；国际版签到接口未开放（后端已按 inactive 归类），不展示入口。 */
-export function variantSupportsCheckin(variant: WbVariant): boolean {
-  return variant !== "ai";
+/**
+ * 两档都支持签到（国际版与国内版是同一族 billing 接口）。
+ *
+ * 国际版的**自动签到**另由设置里的独立开关 `ai_enabled` 控制（默认关闭）；手动签到、
+ * 状态查询与进度展示两档一致。
+ */
+export function variantSupportsCheckin(_variant: WbVariant): boolean {
+  return true;
 }
 
 /** 国际版 Tab 切 CodeBuddy.app；国内版 Tab 仍切 CodeBuddy CN。 */

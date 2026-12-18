@@ -40,7 +40,7 @@ import * as api from "@/lib/api";
 import { usePersistedPreferenceState } from "@/lib/persisted-preference";
 import type { CheckinConfig, CredentialConfig, KeepaliveStateSnapshot, TravelStatus } from "@/lib/types";
 import { accountVariant } from "@/lib/variant";
-import { fetchTodayCheckinMap, fetchTravelMap } from "@/pages/accounts/signals/fetch-maps";
+import { fetchTodayCheckinInfoMap, fetchTravelMap } from "@/pages/accounts/signals/fetch-maps";
 import { useAccountsStore } from "@/stores/accounts";
 
 import { ACCOUNTS_PATH, accountFocusPath, buildOverviewRows, indexRefreshActivity } from "./overview-model";
@@ -103,22 +103,27 @@ export default function OverviewPage() {
     void ensureCredits(accountIds);
   }, [accountIds, ensureCredits]);
 
-  // 签到 / 旅行只有国内版有：国际版账号的这两列恒为「—」（第二行会说明无此能力）。
+  // 签到两档都查（#119 起国际版签到已支持）；旅行仍只有国内版有，国际版恒「—」。
   const cnAccountIds = useMemo(
     () => accounts.filter((account) => accountVariant(account) === "cn").map((account) => account.id),
     [accounts],
   );
 
   useEffect(() => {
-    if (cnAccountIds.length === 0) return;
+    if (accountIds.length === 0) return;
     let cancelled = false;
-    void fetchTodayCheckinMap(cnAccountIds, () => cancelled).then((next) => {
-      if (!cancelled && Object.keys(next).length > 0) setCheckinMap((prev) => ({ ...prev, ...next }));
+    void fetchTodayCheckinInfoMap(accountIds, () => cancelled).then((next) => {
+      if (cancelled || Object.keys(next).length === 0) return;
+      setCheckinMap((prev) => {
+        const merged = { ...prev };
+        for (const [id, snapshot] of Object.entries(next)) merged[id] = snapshot.todayCheckedIn;
+        return merged;
+      });
     });
     return () => {
       cancelled = true;
     };
-  }, [cnAccountIds]);
+  }, [accountIds]);
 
   useEffect(() => {
     if (cnAccountIds.length === 0) return;

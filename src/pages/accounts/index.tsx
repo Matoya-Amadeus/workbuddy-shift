@@ -21,7 +21,6 @@ import { KeepaliveNowPanel } from "./components/keepalive-now-panel";
 import { NoWorkbuddyVariant } from "./components/no-workbuddy-variant";
 import { RenewalMigrationPanel } from "./components/renewal-migration-panel";
 import { RenewalStatusBanner } from "./components/renewal-status-banner";
-import { dailyActivityVisible } from "./daily-activity";
 import { useAccountsPage } from "./hooks/use-accounts-page";
 import { useKeepaliveNow } from "./hooks/use-keepalive-now";
 import { useRenewalOwnership } from "./hooks/use-renewal-ownership";
@@ -243,21 +242,10 @@ export default function AccountsPage() {
   // 且只由用户点按钮（+ 确认框）触发，不与签到/刷新共享任何状态。
   const dailyActivity = useDailyActivity();
   /**
-   * 有没有「真的能跑」的国际版账号：决定每日活跃的按钮 / 确认框 / 结果面板是否出现。
-   *
-   * 判据见 `dailyActivityVisible`：**当前档位是国际版**（`page.effectiveVariant`）**且** 国际版
-   * 档位启用 **且** 库里有凭据可用的国际版账号。注意别传错：
-   * - 传 `page.effectiveVariant`（当前选中的档位），不是 `page.availableVariants`（哪些档位被启用）——
-   *   后者会让国内版界面也显示按钮（Q11）；
-   * - 第一个参数仍要 `page.accounts`（全量库）：结果面板按 `accountId` 在全库里查显示名。
-   *
-   * 按钮、确认框、结果面板三处共用这一个布尔值，不允许出现「按钮藏了但面板还在」。
+   * #119 起官方「每日活跃」奖励已停发、由每日签到取代：国际版界面不再展示该入口
+   * （按钮 / 确认框 / 结果面板一并收起），`daily-activity` 模块与后端代码保留以便恢复。
    */
-  const dailyActivityAvailable = dailyActivityVisible(
-    page.accounts,
-    page.availableVariants,
-    page.effectiveVariant,
-  );
+  const dailyActivityAvailable = false;
   /**
    * 本档位里被「保活独立排除名单」命中、点工具栏「续期」会被跳过的账号数（Q5）。
    *

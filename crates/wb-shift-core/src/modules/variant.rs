@@ -511,14 +511,13 @@ impl WbVariant {
         matches!(self, Self::Cn)
     }
 
-    /// 该档位是否支持签到，**同时门控请求与待签到集合**。
+    /// 该档位是否支持签到（两档都支持：国际版与国内版是同一族 billing 接口）。
     ///
-    /// 国际版没有签到接口：签到链路（自动周期、一键签到、单账号）在发起任何请求前
-    /// 一律跳过国际版账号（见 `checkin::checkin_account`）。它们因此永不产生签到
-    /// 日志，也不计入「今天是否全部已签到」的待签到集合，否则托盘会一直显示
-    /// 「可签到」（见 `checkin::accounts_checked_in_today`）。
+    /// 国际版的**自动签到**另由配置里的 `ai_enabled` 独立开关控制（默认关闭，见
+    /// `checkin::allows_auto_checkin`）：这里的 `true` 只表示「该档位有签到能力」，
+    /// 手动签到、状态查询与打开展示都不受该开关限制。
     pub fn supports_checkin(self) -> bool {
-        matches!(self, Self::Cn)
+        matches!(self, Self::Cn | Self::Ai)
     }
 }
 
@@ -969,9 +968,9 @@ mod tests {
     fn capability_declarations() {
         assert!(WbVariant::Cn.supports_travel());
         assert!(!WbVariant::Ai.supports_travel());
-        // 国际版无签到接口：既不参与签到请求，也不参与「今天是否全部已签到」判定。
+        // 两档都支持签到（国际版自动签到另由 `ai_enabled` 开关控制，默认关）。
         assert!(WbVariant::Cn.supports_checkin());
-        assert!(!WbVariant::Ai.supports_checkin());
+        assert!(WbVariant::Ai.supports_checkin());
     }
 
     #[test]

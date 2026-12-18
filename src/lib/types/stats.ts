@@ -5,6 +5,13 @@ import type { FailureKind } from "./failure";
 
 export interface CheckinConfig {
   enabled: boolean;
+  /**
+   * 国际版（WorkBuddy AI）自动签到独立开关：默认 `false`。
+   *
+   * 打开后国际版账号才参与后台自动签到轮次与「今日全部已签到」进度；手动签到与
+   * 状态查询不受该开关限制。
+   */
+  ai_enabled?: boolean;
   /** 关闭自动签到的账号 id；状态展示和刷新附带签到也跳过，主动手动签到不受影响。 */
   excluded_account_ids?: string[];
   /** 签到时间段（"HH:MM"，本地时区）；空串 = 不限制。两端都合法且 start < end 才生效。 */
@@ -55,11 +62,49 @@ export interface CheckinLog {
   variant?: WbVariant;
 }
 
-export interface CheckinResult {
+/** 签到活动的阶梯奖励项（国际版实测：`[{days, type:"cumulative", credit, claimed}]`）。 */
+export interface CheckinMilestone {
+  days: number;
+  credit: number;
+  claimed: boolean;
+  type?: string;
+}
+
+/**
+ * 签到活动进度字段（两档通用的可选快照；国内版响应缺少时字段缺省）。
+ *
+ * 金额与天数一律来自接口返回，不在前端写死档位金额。
+ */
+export interface CheckinActivity {
+  active?: boolean;
+  todayCheckedIn?: boolean;
+  dailyCredit?: number;
+  todayCredit?: number;
+  totalCredits?: number;
+  cumulativeDays?: number;
+  streakDays?: number;
+  bonusCredit?: number;
+  tomorrowCredit?: number;
+  milestones?: CheckinMilestone[];
+  startTime?: string;
+  endTime?: string;
+}
+
+/** 账号级签到快照（今日状态 + 本月进度）：卡片 chip、总览与结果刷新共用。 */
+export interface CheckinSnapshot extends CheckinActivity {
+  todayCheckedIn: boolean;
+}
+
+export interface CheckinResult extends CheckinActivity {
   result: string;
   error?: string;
   /** 国际版签到活动未开放时的业务判定；不写成功日志、不计入失败重试。 */
   inactive?: boolean;
+  /** 成功领取回执里的本次合计 / 连签日标志等字段。 */
+  credit?: number;
+  isStreakDay?: boolean;
+  serverTime?: string;
+  message?: string;
 }
 
 export interface TravelConfig {

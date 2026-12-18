@@ -182,6 +182,7 @@ export const CHECKIN_SIGNIN_DEFAULT_KEYS = [
   "checkin_start",
   "checkin_end",
   "excluded_account_ids",
+  "ai_enabled",
 ] as const;
 
 /**

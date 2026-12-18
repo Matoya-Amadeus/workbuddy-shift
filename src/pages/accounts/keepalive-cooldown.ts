@@ -79,10 +79,10 @@ export function refreshActionCopy(variant: "cn" | "ai"): {
   creditsDoneTitle: string;
 } {
   // 积分先回来就提示一条；两档文案一致，避免在 hook 里硬编码第二份。
+  // #119 起国际版签到已支持：两档主按钮都是「签到并刷新」，次级动作都是「仅刷新积分」。
   const creditsDoneTitle = "积分已刷新";
-  return variant === "cn"
-    ? { visibleLabel: "签到并刷新", successTitle: "已签到并刷新", refreshOnlyLabel: "仅刷新积分", creditsDoneTitle }
-    : { visibleLabel: "刷新积分", successTitle: "积分已刷新", refreshOnlyLabel: "", creditsDoneTitle };
+  void variant;
+  return { visibleLabel: "签到并刷新", successTitle: "已签到并刷新", refreshOnlyLabel: "仅刷新积分", creditsDoneTitle };
 }
 
 /**

@@ -26,7 +26,7 @@ import { refreshActionCopy } from "../keepalive-cooldown";
  * 不碰签到队列，`refreshCredits` 本身有在途去重与序号保护，重复刷新是安全的——
  * 所以它只跟积分在途（以及本档位没有账号可刷）挂钩，**不看** `busy`。
  *
- * 仅国内版渲染：国际版没有签到接口，主按钮本来就是「刷新积分」，不需要这个次级动作。
+ * 两档都渲染（#119 起国际版也支持签到，主按钮同样会顺带签到）。
  */
 export function RefreshOnlyMenu({
   variant,

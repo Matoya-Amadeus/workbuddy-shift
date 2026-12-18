@@ -341,10 +341,29 @@ export function AutoCheckinCard() {
     autosave.enqueueSave({ excluded_account_ids: next });
   }
 
-  /** 逐账号开关只列出支持签到的档位（国际版签到接口未开放）。 */
-  const checkinAccounts = accounts.filter((account) => variantSupportsCheckin(accountVariant(account)));
-  /** 被关闭参与资格的账号数（空名单 → 0）。折叠行用它显示「已关闭 N 个」。 */
-  const intlOnlyCount = accounts.length - checkinAccounts.length;
+  /**
+   * 国际版（WorkBuddy AI）自动签到独立开关（#119）：默认关闭，打开后国际版账号才参与
+   * 后台自动签到轮次与「今日全部已签到」进度；手动签到不受影响。
+   */
+  function onToggleAiEnabled(next: boolean) {
+    const current = autosave.draft();
+    if (!current) return;
+    autosave.updateDraft({ ...current, ai_enabled: next });
+    autosave.enqueueSave(
+      { ai_enabled: next },
+      next ? { title: "国际版自动签到已开启" } : { title: "国际版自动签到已关闭" },
+    );
+  }
+
+  /** 逐账号开关只列出当前参与自动签到的档位（#119 起国际版需先打开独立开关才列出）。 */
+  const aiEnabled = cfg?.ai_enabled === true;
+  const checkinAccounts = accounts.filter(
+    (account) =>
+      variantSupportsCheckin(accountVariant(account)) &&
+      (accountVariant(account) !== "ai" || aiEnabled),
+  );
+  /** 因国际版自动签到开关关闭而未列出的国际版账号数。 */
+  const aiHiddenCount = accounts.filter((account) => accountVariant(account) === "ai").length;
   const excludedIds = new Set(cfg?.excluded_account_ids ?? []);
   const excludedCount = checkinAccounts.filter((account) => excludedIds.has(account.id)).length;
   const windowIssue = cfg ? checkinWindowIssue(cfg.checkin_start, cfg.checkin_end) : null;
@@ -434,6 +453,28 @@ export function AutoCheckinCard() {
                   {/* 保活阈值 / 续期间隔 / 惰性刷新三行与「启动时检查一次，之后按配置的
                       检查间隔运行」的说明已迁到「保活与续期」卡（Q2）：它们由保活阈值单独
                       控制，与「启用自动签到」开关无关，同卡并列会被当成签到总开关的一部分。 */}
+                  {/* 国际版自动签到独立开关（#119）：默认关闭，打开后国际版账号才进入自动轮次。 */}
+                  <SettingsFieldRow
+                    className={PANEL_ROW}
+                    label="国际版（WorkBuddy AI）自动签到"
+                    description={
+                      <>
+                        默认关闭。打开后国际版账号才参与后台自动签到轮次与「今日全部已签到」进度；
+                        手动签到、状态与累计天数展示不受此开关影响。
+                      </>
+                    }
+                    htmlFor="auto-checkin-ai-switch"
+                  >
+                    <DemoAction>
+                      <Switch
+                        id="auto-checkin-ai-switch"
+                        aria-label="国际版（WorkBuddy AI）自动签到"
+                        checked={aiEnabled}
+                        disabled={autosave.saving}
+                        onCheckedChange={(next) => onToggleAiEnabled(next)}
+                      />
+                    </DemoAction>
+                  </SettingsFieldRow>
                   <RestoreDefaultsRow
                     description="把签到时间段与参与名单恢复为出厂默认（保活参数在「保活与续期」卡里恢复）。"
                     disabled={autosave.saving || !cfg.defaults}
@@ -467,8 +508,8 @@ export function AutoCheckinCard() {
                     emptyText={
                       accounts.length === 0
                         ? "尚未添加账号，添加后可按账号选择是否参与自动签到"
-                        : intlOnlyCount > 0
-                          ? `没有可参与自动签到的账号：其中 ${intlOnlyCount} 个国际版账号不支持自动签到`
+                        : aiHiddenCount > 0 && !aiEnabled
+                          ? `暂无可参与自动签到的账号：其中 ${aiHiddenCount} 个国际版账号需先打开上方「国际版自动签到」开关`
                           : "没有可参与自动签到的账号"
                     }
                     onToggle={onAutoCheckinChange}
