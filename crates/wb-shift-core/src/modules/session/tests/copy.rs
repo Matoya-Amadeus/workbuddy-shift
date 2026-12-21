@@ -2974,20 +2974,28 @@ fn copy_falls_back_to_same_name_space() {
     assert_eq!(space_row_ids(&db, "uid-b"), vec!["tgt-name"]);
 }
 
-/// 同一目录命中两个空间 → 判 ambiguous：不猜，按目录新建并写诊断。
+/// 同一目录命中两个**不同名**空间 → 判 ambiguous：无同名可复用，按目录新建并写诊断。
 #[test]
 fn copy_treats_shared_cwd_as_ambiguous_and_creates_new_space() {
     let env = space_env("space-ambiguous", "D:\\Proj\\A", "D:\\Proj");
     let db = env.paths.workbuddy_db();
+    // 目标两个空间都与源空间共享目录，但都不叫 ResumeForge：没有同名兜底可用。
     insert_space(
         &db,
         "tgt-1",
         "uid-b",
-        "ResumeForge-主",
+        "其它项目甲",
         "D:\\Proj",
         "dev-tgt",
     );
-    insert_space(&db, "tgt-2", "uid-b", "ResumeForge", "D:\\Proj", "dev-tgt");
+    insert_space(
+        &db,
+        "tgt-2",
+        "uid-b",
+        "其它项目乙",
+        "D:\\Proj",
+        "dev-tgt",
+    );
 
     let report = copy(&env, "uid-b", &["sess-1"]);
     assert_eq!(report["copied"].as_array().unwrap().len(), 1, "{report}");
@@ -3000,6 +3008,74 @@ fn copy_treats_shared_cwd_as_ambiguous_and_creates_new_space() {
         report["copied"][0]["spaceNote"], SPACE_AMBIGUOUS_NOTE,
         "必须写诊断"
     );
+}
+
+/// issue #111：目标账号已有一个同名分组、且还有别的分组共享目录时，**复用同名分组**，
+/// 不能再因为「同目录命中多个空间」的歧义给每条新会话各建一个同名分组。
+#[test]
+fn copy_reuses_same_name_space_when_shared_cwd_is_ambiguous_issue_111() {
+    let env = Env::new("space-issue111");
+    let db = env.paths.workbuddy_db();
+    create_space_schema(&db);
+    env.create_edge_db(WbVariant::Cn);
+    env.set_login("uid-a");
+    insert_space(&db, "src-space", "uid-a", "工作杂项", "D:\\Proj", "dev-src");
+    // 目标账号：已有同名分组「工作杂项」，且「旧会话」与它绑定同一个目录 → 按目录匹配歧义。
+    insert_space(&db, "tgt-old", "uid-b", "旧会话", "D:\\Proj", "dev-tgt");
+    insert_space(&db, "tgt-work", "uid-b", "工作杂项", "D:\\Proj", "dev-tgt");
+    for (id, cwd) in [
+        ("sess-1", "D:\\Proj\\A"),
+        ("sess-2", "D:\\Proj\\B"),
+        ("sess-3", "D:\\Proj\\C"),
+    ] {
+        env.add_body(id, &body_text(id));
+        insert_session_with_space(&db, id, "uid-a", cwd, "src-space");
+    }
+
+    let report = copy(&env, "uid-b", &["sess-1", "sess-2", "sess-3"]);
+    assert_eq!(report["copied"].as_array().unwrap().len(), 3, "{report}");
+    let ids = space_row_ids(&db, "uid-b");
+    assert_eq!(
+        ids,
+        vec!["tgt-old".to_string(), "tgt-work".to_string()],
+        "三条新会话必须复用已有同名分组，不得再新建同名空间：{ids:?}"
+    );
+    for item in report["copied"].as_array().unwrap() {
+        let new_id = item["newId"].as_str().unwrap();
+        assert_eq!(
+            session_space(&db, new_id).as_deref(),
+            Some("tgt-work"),
+            "每条副本都要归到已有的「工作杂项」分组，不能再各自新建"
+        );
+        assert!(
+            item.get("spaceNote").is_none(),
+            "复用同名分组不应写「已按目录新建分组」诊断：{item}"
+        );
+    }
+}
+
+/// 目标账号的同名空间 `deleted_at` 存成 NULL 时，也要当作未删除并可复用。
+#[test]
+fn copy_reuses_same_name_space_when_target_deleted_at_is_null() {
+    let env = space_env("space-null-deleted-at", "D:\\Proj\\A", "D:\\Proj");
+    let db = env.paths.workbuddy_db();
+    insert_space(
+        &db,
+        "tgt-name",
+        "uid-b",
+        "ResumeForge",
+        "E:\\别处",
+        "dev-tgt",
+    );
+    Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE spaces SET deleted_at = NULL WHERE id = 'tgt-name'", [])
+        .unwrap();
+
+    let report = copy(&env, "uid-b", &["sess-1"]);
+    let new_id = env.first_copy_id(&report);
+    assert_eq!(session_space(&db, &new_id).as_deref(), Some("tgt-name"));
+    assert_eq!(space_row_ids(&db, "uid-b"), vec!["tgt-name"], "不得新建空间");
 }
 
 /// 目标账号一个空间都没有 → 用设备级 device-id 建组，并写 `space_folders`。

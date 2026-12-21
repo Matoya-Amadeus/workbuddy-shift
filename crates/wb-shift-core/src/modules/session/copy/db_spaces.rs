@@ -256,6 +256,11 @@ fn space_folder_rows(conn: &Connection, space_id: &str, meta: &SpaceMeta) -> Vec
 ///
 /// 名字兜底保留改造前的两级：先「同名 + 同文件夹」精确命中，再退回只按名字——
 /// 目标行的路径列可能为空或换了位置，此时复用明显优于再造一个重复项目。
+///
+/// 即使 `ambiguous`（多个目标空间绑定同一目录），只要按名字能命中就**复用**而不是新建：
+/// 多个分组共用目录是常见形态；旧策略在歧义时拒绝复用同名空间，会让每同步一条新会话
+/// 都因歧义再新建一个同名分组、越建越多（issue #111：新建 3 条 → 出现 4 个同名分组）。
+/// 路径歧义只影响「按目录唯一匹配」，不再用来否决同名复用。
 pub(in crate::modules::session) fn find_target_space_id(
     conn: &Connection,
     target_uid: &str,
@@ -347,14 +352,14 @@ pub(in crate::modules::session) fn find_target_space_id(
         };
     }
 
-    // 3) 同名兜底（改造前逻辑）。ambiguous 时若兜底命中的正是「争议空间」之一，
-    // 就**不复用**——那等于在两个候选里偷偷选一个，违反「不猜」的约定。
+    // 3) 同名兜底（改造前逻辑）。与其它查询同口径把 `deleted_at IS NULL` 视为未删除，
+    // 兼容可能未写 `-1` 的库；ambiguity 不阻止同名复用（见函数注释，issue #111）。
     let mut by_name: Option<String> = None;
     if let Some(folder) = meta.create_folder_path.as_deref() {
         if column_exists(conn, "spaces", "create_folder_path") {
             by_name = conn
                 .query_row(
-                    "SELECT id FROM spaces WHERE user_id = ?1 AND name = ?2 AND deleted_at = -1 AND create_folder_path = ?3 ORDER BY updated_at DESC LIMIT 1",
+                    "SELECT id FROM spaces WHERE user_id = ?1 AND name = ?2 AND COALESCE(deleted_at, -1) = -1 AND create_folder_path = ?3 ORDER BY updated_at DESC LIMIT 1",
                     rusqlite::params![target_uid, meta.name, folder],
                     |row| row.get::<_, String>(0),
                 )
@@ -364,21 +369,11 @@ pub(in crate::modules::session) fn find_target_space_id(
     if by_name.is_none() {
         by_name = conn
             .query_row(
-                "SELECT id FROM spaces WHERE user_id = ?1 AND name = ?2 AND deleted_at = -1 ORDER BY updated_at DESC LIMIT 1",
+                "SELECT id FROM spaces WHERE user_id = ?1 AND name = ?2 AND COALESCE(deleted_at, -1) = -1 ORDER BY updated_at DESC LIMIT 1",
                 rusqlite::params![target_uid, meta.name],
                 |row| row.get::<_, String>(0),
             )
             .ok();
-    }
-    if ambiguous {
-        if let Some(id) = &by_name {
-            if hits.contains(id) {
-                return SpaceLookup {
-                    id: None,
-                    ambiguous: true,
-                };
-            }
-        }
     }
     SpaceLookup {
         id: by_name,
