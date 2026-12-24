@@ -176,7 +176,6 @@ async fn http_request_with_proxy_classified(
     headers: Option<&HashMap<String, String>>,
     proxy: Option<&str>,
 ) -> ClassifiedHttpResponse {
-    let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
     let client = match proxy.map(str::trim).filter(|value| !value.is_empty()) {
         Some(proxy) => match http_client_builder()
             .proxy(match reqwest::Proxy::all(proxy) {
@@ -202,6 +201,44 @@ async fn http_request_with_proxy_classified(
         },
         None => http_client().clone(),
     };
+    http_request_with_client(url, method, body, headers, client).await
+}
+
+/// 不走系统 / 环境代理的直连客户端。
+///
+/// 供「显式更新代理为空」时作为系统代理路径的并行兜底：macOS `reqwest` 开启
+/// `system-proxy` 后会走系统 HTTP 代理（如本地 HTTP 代理软件）；若系统代理
+/// 恰好失效/卡顿，直连（TUN/直连网络）仍能在预算内拿到清单。
+fn http_direct_client() -> &'static reqwest::Client {
+    static DIRECT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    DIRECT_CLIENT.get_or_init(|| {
+        http_client_builder()
+            .no_proxy()
+            .build()
+            .expect("failed to build direct reqwest client")
+    })
+}
+
+/// 直连（忽略系统代理与 HTTP(S)_PROXY 环境变量）请求，返回解析后的 JSON。
+pub async fn http_request_direct(
+    url: &str,
+    method: &str,
+    body: Option<Value>,
+    headers: Option<&HashMap<String, String>>,
+) -> Value {
+    http_request_with_client(url, method, body, headers, http_direct_client().clone())
+        .await
+        .body
+}
+
+async fn http_request_with_client(
+    url: &str,
+    method: &str,
+    body: Option<Value>,
+    headers: Option<&HashMap<String, String>>,
+    client: reqwest::Client,
+) -> ClassifiedHttpResponse {
+    let method = reqwest::Method::from_bytes(method.as_bytes()).unwrap_or(reqwest::Method::GET);
     let mut req = client.request(method, url);
     req = req.header("Content-Type", "application/json");
     if let Some(h) = headers {

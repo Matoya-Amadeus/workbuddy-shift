@@ -9,7 +9,9 @@
 //! 3. 成功结果进程级缓存 6 小时，缓存命中不发网络请求；
 //! 4. 失败结果按 10 分钟起指数退避（上限 6 小时）负缓存，`force=true` 绕过。
 //!
-//! 单次检查预算：三条候选各 8s（并行）+ 302 兜底 8s = 最坏 16s；宿主层另有 20s 总预算。
+//! 单次检查预算：三条候选各 12s（并行）+ 302 兜底 8s = 最坏 20s；宿主层另有 24s 总预算。
+//! 无显式更新代理时，候选清单一路走系统代理、一路直连（绕系统代理）并行，避免系统代理
+//! 失效/卡顿时把可达的 GitHub 误判成超时。
 
 use semver::Version;
 use serde_json::{json, Value};
@@ -20,7 +22,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use crate::modules::config::{
-    atomic_write, http_request_raw, http_request_with_proxy, now_secs, store_dir,
+    atomic_write, http_request_direct, http_request_raw, http_request_with_proxy, now_secs,
+    store_dir,
 };
 use crate::modules::error_log;
 use crate::modules::locks;
@@ -40,7 +43,8 @@ pub const GITHUB_REPO: &str = "workbuddy-shift";
 const CACHE_TTL_SECS: i64 = 6 * 60 * 60;
 
 /// 单条 manifest 请求超时（三条候选并行，总耗时约等于单条）。
-const MANIFEST_TIMEOUT: Duration = Duration::from_secs(8);
+/// 经系统代理访问 GitHub 时偶发 8s 以上才返回，放宽到 12s 降低误报。
+const MANIFEST_TIMEOUT: Duration = Duration::from_secs(12);
 /// 302 兜底请求超时。
 const FALLBACK_TIMEOUT: Duration = Duration::from_secs(8);
 /// 失败负缓存起点（10 分钟），按尝试次数指数退避。
@@ -250,52 +254,59 @@ fn manifest_headers() -> HashMap<String, String> {
     headers
 }
 
-/// 单条 manifest 请求：8s 超时 + 失败写入 error.log（耗时 / 错误链）。
-async fn fetch_manifest_at(url: String, proxy: Option<String>) -> Option<Value> {
+/// 候选清单的传输选择：无显式更新代理时，第二条候选改走直连（与第一条的系统代理并行）；
+/// 有显式代理时所有候选都走显式代理（不再绕开用户配置）。
+fn manifest_uses_direct_fallback(index: usize, has_explicit_proxy: bool) -> bool {
+    index == 1 && !has_explicit_proxy
+}
+
+/// 单条 manifest 请求：12s 超时；失败返回原因，由调用方在全部候选失败时统一落日志，
+/// 避免「某一路代理超时、另一路已成功」仍刷 error.log。
+async fn fetch_manifest_at(
+    url: String,
+    proxy: Option<String>,
+    direct: bool,
+) -> Result<Value, String> {
     if url.is_empty() {
-        return None;
+        return Err(String::new());
     }
     let started = Instant::now();
     let headers = manifest_headers();
-    let request = http_request_with_proxy(&url, "GET", None, Some(&headers), proxy.as_deref());
+    let request = async {
+        if direct {
+            http_request_direct(&url, "GET", None, Some(&headers)).await
+        } else {
+            http_request_with_proxy(&url, "GET", None, Some(&headers), proxy.as_deref()).await
+        }
+    };
     match tokio::time::timeout(MANIFEST_TIMEOUT, request).await {
         Ok(resp) => {
             let version = resp.get("version").and_then(|v| v.as_str()).unwrap_or("");
             if !version.trim().is_empty() {
-                return Some(resp);
+                return Ok(resp);
             }
             let message = resp
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("更新清单解析失败");
-            error_log::record(
-                "backend",
-                "更新清单不可用",
-                &format!(
-                    "url={url} 耗时={}ms 原因={message}",
-                    started.elapsed().as_millis()
-                ),
-            );
-            None
+            Err(format!(
+                "url={url} 耗时={}ms 原因={message}",
+                started.elapsed().as_millis()
+            ))
         }
-        Err(_) => {
-            error_log::record(
-                "backend",
-                "更新清单请求超时",
-                &format!(
-                    "url={url} 超时={}s 实际耗时={}ms",
-                    MANIFEST_TIMEOUT.as_secs(),
-                    started.elapsed().as_millis()
-                ),
-            );
-            None
-        }
+        Err(_) => Err(format!(
+            "url={url} 超时={}s 实际耗时={}ms",
+            MANIFEST_TIMEOUT.as_secs(),
+            started.elapsed().as_millis()
+        )),
     }
 }
 
 /// 并行拉取三条候选清单，按优先级返回第一个成功结果。
 ///
 /// 并行是第 2 条的核心：串行时 3 × 30s 会把「一次检查」放大到 90s 以上。
+/// 无显式代理时候选 2 与候选 1 分别走直连 / 系统代理两条路径：系统代理失效时直连兜底，
+/// 直连不可用时系统代理兜底；全部失败才把各候选原因汇总返回（由上层决定是否记日志）。
 async fn fetch_manifest_version(
     owner: &str,
     repo: &str,
@@ -303,17 +314,36 @@ async fn fetch_manifest_version(
 ) -> Result<Value, String> {
     let urls = updater_manifest_urls(owner, repo, std::env::consts::OS, std::env::consts::ARCH);
     let proxy = proxy.map(str::to_string);
+    let has_explicit_proxy = proxy.is_some();
     let first = urls.first().cloned().unwrap_or_default();
     let second = urls.get(1).cloned().unwrap_or_default();
     let third = urls.get(2).cloned().unwrap_or_default();
-    let (a, b, c) = tokio::join!(
-        fetch_manifest_at(first, proxy.clone()),
-        fetch_manifest_at(second, proxy.clone()),
-        fetch_manifest_at(third, proxy),
-    );
-    a.or(b)
-        .or(c)
-        .ok_or_else(|| "更新清单不可达（候选地址全部失败）".to_string())
+    // 用 JoinSet 等「最先成功」的候选：某一路超时不会把已成功的另一路拖到超时才返回。
+    let mut set = tokio::task::JoinSet::new();
+    for (index, url) in [first, second, third].into_iter().enumerate() {
+        let proxy = proxy.clone();
+        let direct = manifest_uses_direct_fallback(index, has_explicit_proxy);
+        set.spawn(async move { fetch_manifest_at(url, proxy, direct).await });
+    }
+    let mut errors = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(value)) => {
+                set.abort_all();
+                return Ok(value);
+            }
+            Ok(Err(error)) if !error.is_empty() => errors.push(error),
+            Ok(Err(_)) | Err(_) => {}
+        }
+    }
+    if errors.is_empty() {
+        Err("更新清单不可达（候选地址全部失败）".to_string())
+    } else {
+        Err(format!(
+            "更新清单不可达（候选地址全部失败）：{}",
+            errors.join("；")
+        ))
+    }
 }
 
 /// 兜底端点：请求 `/releases/latest`，读 302 `Location` 头（形如
@@ -627,6 +657,17 @@ mod tests {
                 "https://github.com/magicapple123/workbuddy-shift/releases/latest/download/latest-macos-x86_64.json",
             ]
         );
+    }
+
+    /// 无显式更新代理时仅第二条候选走直连兜底；显式配置代理时不绕路。
+    #[test]
+    fn manifest_transport_fallback_policy() {
+        assert!(!manifest_uses_direct_fallback(0, false));
+        assert!(manifest_uses_direct_fallback(1, false));
+        assert!(!manifest_uses_direct_fallback(2, false));
+        assert!(!manifest_uses_direct_fallback(1, true));
+        assert!(MANIFEST_TIMEOUT >= Duration::from_secs(10));
+        assert!(FALLBACK_TIMEOUT <= MANIFEST_TIMEOUT);
     }
 
     /// 默认更新源必须是本项目自己的发布仓库（上游 changexbc 会让用户被"升级"回原版）。
