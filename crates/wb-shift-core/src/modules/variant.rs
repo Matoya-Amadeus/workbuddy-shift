@@ -50,9 +50,11 @@ const AI_WINDOWS_IMAGES: [&str; 1] = ["WorkBuddyAI"];
 /// `workbuddy-cua`（computer-use 插件）与 `workbuddy-shift-desktop`（本工具），
 /// 模糊匹配会把它们当成客户端。
 ///
-/// 国际版的 `-app` 形态**未实测**，本轮不猜 `WorkBuddyAI-app`（见清单「待实测」）。
+/// 国际版同样由启动器 `WorkBuddyAI.exe` 拉起 `versions\<ver>\WorkBuddyAI-app.exe`
+/// （2026-12-23 Windows 测试机安装 WorkBuddy AI 5.12.5 实测：运行中进程全部是 `WorkBuddyAI-app.exe`，
+/// `WorkBuddyAI.exe` 进程为空集）。
 const CN_WINDOWS_PROCESS_IMAGES: [&str; 2] = ["WorkBuddy", "WorkBuddy-app"];
-const AI_WINDOWS_PROCESS_IMAGES: [&str; 1] = ["WorkBuddyAI"];
+const AI_WINDOWS_PROCESS_IMAGES: [&str; 2] = ["WorkBuddyAI", "WorkBuddyAI-app"];
 
 const CN_MACOS_APPS: [&str; 1] = ["WorkBuddy.app"];
 const AI_MACOS_APPS: [&str; 1] = ["WorkBuddy AI.app"];
@@ -911,8 +913,8 @@ mod tests {
         );
         assert_eq!(
             WbVariant::Ai.windows_process_image_names(),
-            ["WorkBuddyAI"].as_slice(),
-            "国际版 -app 形态未实测，本轮不得臆造"
+            ["WorkBuddyAI", "WorkBuddyAI-app"].as_slice(),
+            "国际版 5.12.5 实测运行进程为 WorkBuddyAI-app.exe"
         );
         // 安装名保持启动器：`launch_workbuddy` 的 [0]、注册表 probe、默认路径都靠它。
         assert_eq!(

@@ -281,8 +281,8 @@ INFO: No tasks are running which match the specified criteria.
         assert_eq!(cn, vec![2001, 2002], "国内版必须认 -app，且不吞国际版");
         assert_eq!(
             ai,
-            vec![2003],
-            "国际版 -app 形态未实测，不得凭猜测命中 2004"
+            vec![2003, 2004],
+            "国际版 5.12.5 实测运行进程为 WorkBuddyAI-app.exe：必须认 -app，且不吞国内版"
         );
     }
 
@@ -325,7 +325,12 @@ INFO: No tasks are running which match the specified criteria.
         );
         assert_eq!(
             windows_process_exe_names(WbVariant::Ai),
-            vec!["WorkBuddyAI.exe".to_string()]
+            vec!["WorkBuddyAI.exe".to_string(), "WorkBuddyAI-app.exe".to_string()]
+        );
+        assert_eq!(
+            windows_exe_names(WbVariant::Ai),
+            vec!["WorkBuddyAI.exe".to_string()],
+            "国际版启动/安装名仍只认启动器（-app 只进进程识别）"
         );
         assert_eq!(
             windows_exe_names(WbVariant::Cn),
