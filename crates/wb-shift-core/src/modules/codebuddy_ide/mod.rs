@@ -90,10 +90,15 @@ fn active_account_id_from_state() -> Option<String> {
 
 fn windows_image_stem(name: &str) -> &str {
     let file = name.rsplit(['\\', '/']).next().unwrap_or(name).trim();
-    if file.len() >= 4 && file[file.len() - 4..].eq_ignore_ascii_case(".exe") {
-        file[..file.len() - 4].trim()
-    } else {
-        file
+    // 按字节判断 ASCII 后缀，再用 get 切片：多字节字符（中文 / emoji）的字节长度
+    // 可能让 `len - 4` 落在字符边界外，直接切片会 panic。
+    let bytes = file.as_bytes();
+    if bytes.len() < 4 || !bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        return file;
+    }
+    match file.get(..file.len() - 4) {
+        Some(stem) => stem.trim(),
+        None => file,
     }
 }
 
@@ -266,7 +271,9 @@ fn windows_ide_fallback_exe_candidates(
         if !letter.is_ascii_alphabetic() {
             continue;
         }
-        let root = format!("{letter}:");
+        // 明确带根：`PathBuf::from("C:")` 是盘符相对路径（join 出 `C:Users\…`），
+        // 必须以 `C:/` 表示盘符根（Windows 上 join 归一为 `C:\Users\…`）。
+        let root = format!("{letter}:/");
         if let Some(user) = user {
             push_install(
                 PathBuf::from(&root)

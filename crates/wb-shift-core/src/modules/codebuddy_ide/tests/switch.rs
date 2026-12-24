@@ -182,6 +182,48 @@
     }
 
     #[test]
+    fn windows_ide_drive_fallback_uses_drive_root_not_drive_relative() {
+        let cands = windows_ide_fallback_exe_candidates(None, None, None, Some("Zhou"), &['c']);
+        let text: Vec<String> = cands
+            .iter()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .collect();
+        for expected in [
+            "C:/Users/Zhou/AppData/Local/Programs/WorkBuddy Code/WorkBuddy Code.exe",
+            "C:/Users/Zhou/AppData/Local/Programs/CodeBuddy/CodeBuddy.exe",
+            "C:/Program Files/WorkBuddy Code/WorkBuddy Code.exe",
+            "C:/Program Files/CodeBuddy/CodeBuddy.exe",
+        ] {
+            assert!(text.iter().any(|p| p == expected), "缺少 {expected}: {text:?}");
+        }
+        for path in &text {
+            assert!(path.starts_with("C:/"), "盘符根丢失: {path}");
+            assert!(
+                !path.starts_with("C:Users") && !path.starts_with("C:Program Files"),
+                "不得生成盘符相对路径: {path}"
+            );
+        }
+        assert!(cands.iter().all(|p| is_codebuddy_ide_windows_exe(&p.to_string_lossy())));
+    }
+
+    #[test]
+    fn windows_image_stem_is_panic_free_on_multibyte_names() {
+        assert_eq!(windows_image_stem("中文.exe"), "中文");
+        assert_eq!(windows_image_stem("微信.EXE"), "微信");
+        assert_eq!(windows_image_stem(r"C:\中文目录\微信.exe"), "微信");
+        assert_eq!(windows_image_stem("ab中c"), "ab中c");
+        assert_eq!(windows_image_stem("中中中中"), "中中中中");
+        assert_eq!(windows_image_stem("中中中.exe"), "中中中");
+        assert_eq!(windows_image_stem("😀.exe"), "😀");
+        assert_eq!(windows_image_stem("😀"), "😀");
+        assert_eq!(windows_image_stem(""), "");
+        assert!(!is_codebuddy_ide_image_name("中文.exe"));
+        assert!(!is_codebuddy_ide_windows_exe(r"C:\中文目录\微信.exe"));
+        assert!(!is_codebuddy_ide_image_name("中中中中"));
+        assert!(is_codebuddy_ide_image_name(r"C:\中文目录\WorkBuddy Code.exe"));
+    }
+
+    #[test]
     fn linux_cmdline_matcher_accepts_intl_not_cn_or_switcher() {
         assert!(linux_cmdline_is_codebuddy_ide(
             "/opt/codebuddy/codebuddy --foo"
