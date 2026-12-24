@@ -229,7 +229,12 @@ pub(super) fn execute(ctx: &CleanContext, mut plan: Plan) -> Result<Value, Strin
         // （旧实现用 `let _ =` 丢弃错误，界面照样显示清理成功）。
         if let Err(error) = remove_group_members(ctx.store(), ctx.variant, &deleted_ids) {
             plan.warnings.push(format!("会话关联记录同步失败：{error}"));
-            crate::modules::error_log::record("session_links", "清理后同步关联记录失败", &error);
+            crate::modules::error_log::record_in(
+                ctx.store(),
+                "session_links",
+                "清理后同步关联记录失败",
+                &error,
+            );
         }
     }
     if !plan.rows.is_empty() {

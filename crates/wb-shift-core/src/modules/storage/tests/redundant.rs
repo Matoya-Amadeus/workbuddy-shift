@@ -143,6 +143,16 @@ fn redundant_all_deletes_duplicates_and_keeps_newest() {
     // 结果里的说明是完成时态（与确认框里的「将删除」区分开）。
     let done = result["note"].as_str().expect("note");
     assert!(done.starts_with("已删除 1 条"), "{done}");
+
+    // 本用例的关联表含同 uid 重复 active 成员，清理后的成员摘除会失败并记日志：
+    // 日志必须落在沙箱 data root（不能污染真实 ~/.workbuddy-shift/error.log）。
+    let log = std::fs::read_to_string(sandbox.roots.store.join("error.log"))
+        .expect("同步失败日志应写入沙箱 store_root/error.log");
+    assert!(log.contains("清理后同步关联记录失败"), "{log}");
+    assert!(
+        log.contains("账号 u1 在同一组内出现多条有效成员记录"),
+        "{log}"
+    );
 }
 
 #[test]
