@@ -110,14 +110,48 @@ def parse_version(tag: str) -> tuple[int, int, int]:
 
 
 def key_id(base64_blob: str) -> str | None:
-    """minisign：算法 2 字节 + key id 8 字节（小端）在前 10 字节。"""
+    """从 Tauri 的 pubkey / signature 字段解析 minisign key id（展示形式：大端 hex）。
+
+    真实输入是两种形态之一：
+    1. 外层 base64 → 完整 minisign 文本（`untrusted comment: ...` 行 + 第二行 base64 blob），
+       需要解外层、跳过注释行、再解第二行得到 blob；
+    2. 直接是 base64(blob)（无注释包装）。
+
+    blob 前 10 字节 = 2 字节算法（`Ed` 公钥 / `ED` 签名）+ 8 字节 key id（小端存放，
+    展示时反转字节序，如 blob 字节 `AA1AD0DF5755CA95` → `95CA5557DFD01AAA`）。
+    旧实现只解外层就取 raw[2:10]：对 pubkey 与 signature 文本都取到 `"trusted "` 的字节，
+    两边恒等导致 key id 校验失效。
+    """
+    text = base64_blob.strip()
+    if not text:
+        return None
     try:
-        raw = base64.b64decode(base64_blob.strip(), validate=True)
+        raw = base64.b64decode(text, validate=True)
     except Exception:
         return None
-    if len(raw) < 10:
+    blob = raw
+    try:
+        decoded_text = raw.decode("ascii")
+    except UnicodeDecodeError:
+        decoded_text = None
+    if decoded_text is not None and decoded_text.lstrip().startswith("untrusted comment"):
+        blob_line = next(
+            (
+                line.strip()
+                for line in decoded_text.splitlines()
+                if line.strip() and not line.strip().startswith(("untrusted comment", "trusted comment"))
+            ),
+            None,
+        )
+        if blob_line is None:
+            return None
+        try:
+            blob = base64.b64decode(blob_line, validate=True)
+        except Exception:
+            return None
+    if len(blob) < 10:
         return None
-    return raw[2:10].hex().upper()
+    return blob[2:10][::-1].hex().upper()
 
 
 def download_manifest(owner_repo: str, tag: str, attempts: int = 12) -> dict:
@@ -223,7 +257,7 @@ def check_manifest(tag: str, config_path: str = "src-tauri/tauri.conf.json") -> 
 
 
 def selftest() -> int:
-    """不联网的名字规则自测，CI 里跑，防止预发布版本再被误判。"""
+    """不联网的名字规则 + minisign key id 解析自测，CI 里跑，防止预发布误判与验签失效。"""
     accepted = [
         "workbuddy-shift_0.2.1_x64-setup.exe",
         "workbuddy-shift_0.2.1-rc.1_x64-setup.exe",
@@ -241,6 +275,61 @@ def selftest() -> int:
     if bad:
         print(f"self-test failed: {bad}")
         return 1
+
+    # minisign key id：Tauri 的 pubkey / signature 是「外层 base64 → 注释行 + 第二行 blob」
+    key_bytes = bytes.fromhex("AA1AD0DF5755CA95")  # 小端存放，展示为 95CA5557DFD01AAA
+    pub_blob = b"Ed" + key_bytes + b"\x11" * 32
+    pub_text = (
+        "untrusted comment: minisign public key: 95CA5557DFD01AAA\n"
+        + base64.b64encode(pub_blob).decode()
+        + "\n"
+    )
+    sig_blob = b"ED" + key_bytes + b"\x22" * 64
+    sig_text = (
+        "untrusted comment: signature from tauri secret key\n"
+        + base64.b64encode(sig_blob).decode()
+        + "\n"
+    )
+    other_blob = b"Ed" + bytes.fromhex("1122334455667788") + b"\x00" * 32
+    key_id_cases: list[tuple[str, str | None]] = [
+        (base64.b64encode(pub_text.encode()).decode(), "95CA5557DFD01AAA"),
+        (base64.b64encode(sig_text.encode()).decode(), "95CA5557DFD01AAA"),
+        (base64.b64encode(pub_blob).decode(), "95CA5557DFD01AAA"),
+        (base64.b64encode(sig_blob).decode(), "95CA5557DFD01AAA"),
+        (base64.b64encode(other_blob).decode(), "8877665544332211"),
+        ("not-base64!!!", None),
+        (base64.b64encode(b"Ed\x00").decode(), None),
+        (base64.b64encode(b"untrusted comment: only comment\n").decode(), None),
+    ]
+    for encoded, want in key_id_cases:
+        got = key_id(encoded)
+        if got != want:
+            print(f"self-test failed: key_id mismatch got={got!r} want={want!r}")
+            return 1
+    if key_id(base64.b64encode(pub_text.encode()).decode()) == "7472757374656420":
+        print("self-test failed: key_id parsed comment text bytes ('trusted ') instead of key id")
+        return 1
+
+    # 与仓库当前公钥注释里的 key id 对照（轮换密钥时注释与 blob 同步变化，断言仍成立）
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    config_path = os.path.join(repo_root, "src-tauri", "tauri.conf.json")
+    if os.path.exists(config_path):
+        with open(config_path, encoding="utf-8") as handle:
+            config = json.load(handle)
+        pubkey = (
+            config.get("plugins", {}).get("updater", {}).get("pubkey")
+            or config.get("tauri", {}).get("plugins", {}).get("updater", {}).get("pubkey")
+        )
+        if pubkey:
+            decoded = base64.b64decode(pubkey.strip()).decode("ascii", "replace")
+            match = re.search(r"minisign public key:\s*([0-9A-Fa-f]{16})", decoded)
+            if match and key_id(pubkey) != match.group(1).upper():
+                print(
+                    f"self-test failed: config pubkey key_id={key_id(pubkey)!r} "
+                    f"!= comment {match.group(1).upper()!r}"
+                )
+                return 1
+
     print("self-test passed")
     return 0
 
