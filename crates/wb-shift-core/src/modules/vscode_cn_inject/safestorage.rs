@@ -153,6 +153,40 @@ pub(super) fn get_macos_safe_storage_password(service: &str) -> Result<String, S
     })
 }
 
+/// 5.1 更名后部分全新安装写入新 Safe Storage 条目；旧 service 仍优先，仅作兜底映射。
+#[cfg(any(test, target_os = "macos"))]
+pub(super) fn macos_keychain_fallback_service(service: &str) -> Option<&'static str> {
+    match service {
+        "CodeBuddy Safe Storage" => Some("WorkBuddy Code Safe Storage"),
+        "CodeBuddy CN Safe Storage" => Some("WorkBuddy Code CN Safe Storage"),
+        _ => None,
+    }
+}
+
+/// 先按旧名读取；失败时再对新名做不带 `-w` 的元数据探测（不触发 secret ACL 弹窗），
+/// 确认条目存在后才读一次密码；仍失败则返回基于旧名的原始错误文案。
+#[cfg(target_os = "macos")]
+pub(super) fn get_macos_safe_storage_password_for_target(service: &str) -> Result<String, String> {
+    match get_macos_safe_storage_password(service) {
+        Ok(password) => Ok(password),
+        Err(primary_err) => {
+            let Some(fallback) = macos_keychain_fallback_service(service) else {
+                return Err(primary_err);
+            };
+            let exists = crate::modules::process::run_cmd_timeout(
+                "security",
+                &["find-generic-password", "-s", fallback],
+                5,
+            )
+            .is_some_and(|out| out.status.success());
+            if !exists {
+                return Err(primary_err);
+            }
+            get_macos_safe_storage_password(fallback).map_err(|_| primary_err)
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(super) const LINUX_V10_KEY: [u8; 16] = [
     0xfd, 0x62, 0x1f, 0xe5, 0xa2, 0xb4, 0x02, 0x53, 0x9d, 0xfa, 0x14, 0x7c, 0xa9, 0x27, 0x27, 0x78,
@@ -296,7 +330,7 @@ pub(super) fn decrypt_secret_payload(
     #[cfg(target_os = "macos")]
     {
         let _ = data_root;
-        let password = get_macos_safe_storage_password(target.macos_keychain_service)?;
+        let password = get_macos_safe_storage_password_for_target(target.macos_keychain_service)?;
         let key = pbkdf2_sha1_key(&password, 1003);
         decrypt_cbc_prefixed(encrypted, V10_PREFIX, &key)
     }
@@ -344,7 +378,7 @@ pub(super) fn encrypt_secret_payload(
     #[cfg(target_os = "macos")]
     {
         let _ = (preferred_prefix, data_root);
-        let password = get_macos_safe_storage_password(target.macos_keychain_service)?;
+        let password = get_macos_safe_storage_password_for_target(target.macos_keychain_service)?;
         let key = pbkdf2_sha1_key(&password, 1003);
         encrypt_cbc_prefixed(V10_PREFIX, &key, plaintext)
     }

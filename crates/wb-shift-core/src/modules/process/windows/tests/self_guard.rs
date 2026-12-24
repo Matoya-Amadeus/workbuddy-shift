@@ -210,6 +210,10 @@
             "CodeBuddy CN.exe",
             "codebuddy.exe",
             "WORKBUDDY-APP.EXE",
+            "WorkBuddy Code.exe",
+            "WorkBuddy Code CN.exe",
+            r"C:\Users\A\AppData\Local\Programs\WorkBuddy Code\WorkBuddy Code.exe",
+            r"C:\Users\A\AppData\Local\Programs\WorkBuddy Code CN\WorkBuddy Code CN.exe",
         ] {
             assert!(is_host_process_name(host), "应判为宿主：{host}");
         }

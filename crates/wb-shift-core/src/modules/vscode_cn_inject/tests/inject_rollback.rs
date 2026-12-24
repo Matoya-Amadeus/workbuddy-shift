@@ -207,3 +207,26 @@
 
         std::fs::remove_dir_all(dir).ok();
     }
+
+    #[test]
+    fn macos_keychain_fallback_maps_only_codebuddy_services() {
+        assert_eq!(
+            macos_keychain_fallback_service("CodeBuddy Safe Storage"),
+            Some("WorkBuddy Code Safe Storage")
+        );
+        assert_eq!(
+            macos_keychain_fallback_service("CodeBuddy CN Safe Storage"),
+            Some("WorkBuddy Code CN Safe Storage")
+        );
+        assert_eq!(macos_keychain_fallback_service("Code Safe Storage"), None);
+        assert_eq!(macos_keychain_fallback_service("Unknown Safe Storage"), None);
+        assert_eq!(macos_keychain_fallback_service(""), None);
+        assert_eq!(
+            CODEBUDDY_INTL_TARGET.macos_keychain_service,
+            "CodeBuddy Safe Storage"
+        );
+        assert_eq!(
+            CODEBUDDY_CN_TARGET.macos_keychain_service,
+            "CodeBuddy CN Safe Storage"
+        );
+    }

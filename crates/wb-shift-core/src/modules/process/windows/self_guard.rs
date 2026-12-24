@@ -102,7 +102,8 @@ pub(crate) fn self_tree_risk(pids: &[u32], ancestors: Option<&[u32]>) -> SelfTre
 /// 宿主家族的映像名主干（小写、去掉 `.exe` 与目录后比较）。
 ///
 /// 只列**会持有 Job / 控制台、并有可能把本工具拉起来的宿主**：WorkBuddy 两个档位的
-/// 安装名与运行名、CodeBuddy IDE 与 CLI。**刻意不含**两类名字：
+/// 安装名与运行名、CodeBuddy IDE 与 CLI，以及 2026-12 更名后的 `WorkBuddy Code` /
+/// `WorkBuddy Code CN`（5.1 新名，含国内版目录下的运行名）。**刻意不含**两类名字：
 ///
 /// - `workbuddy-shift*`：本工具自身。算进来会让「自己重启自己」永远切不了号；
 /// - `companion-runtime`：本工具自己的悬浮窗伴生进程，它是**子进程**而不是宿主；
@@ -116,6 +117,8 @@ pub(crate) const HOST_IMAGE_STEMS: &[&str] = &[
     "codebuddy",
     "codebuddy cn",
     "codebuddy-cli",
+    "workbuddy code",
+    "workbuddy code cn",
 ];
 
 /// 映像名归一化：去目录、去 `.exe`、转小写（只用于宿主家族比较，不参与路径解析）。

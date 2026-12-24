@@ -30,8 +30,8 @@ use crate::modules::vscode_cn_inject::{
 const STATE_FILE: &str = "codebuddy_cn_ide.json";
 #[cfg(target_os = "macos")]
 const MACOS_BUNDLE_ID: &str = "com.tencent.codebuddycn";
-#[cfg(target_os = "macos")]
-const MACOS_APP_NAME: &str = "CodeBuddy CN.app";
+#[cfg(any(test, target_os = "macos"))]
+const MACOS_APP_NAMES: [&str; 2] = ["WorkBuddy Code CN.app", "CodeBuddy CN.app"];
 
 fn state_path() -> PathBuf {
     store_dir().join(STATE_FILE)
@@ -80,30 +80,30 @@ fn windows_image_stem(name: &str) -> &str {
     }
 }
 
-/// 精确映像名：`CodeBuddy CN`（忽略 .exe / 路径 / 大小写）。
+/// 精确映像名：`CodeBuddy CN` 或 5.1 更名后的 `WorkBuddy Code CN`（忽略 .exe / 路径 / 大小写）。
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 fn is_codebuddy_cn_image_name(name: &str) -> bool {
-    windows_image_stem(name).eq_ignore_ascii_case("CodeBuddy CN")
+    let stem = windows_image_stem(name);
+    stem.eq_ignore_ascii_case("CodeBuddy CN") || stem.eq_ignore_ascii_case("WorkBuddy Code CN")
 }
 
-fn is_plain_codebuddy_image_name(name: &str) -> bool {
-    windows_image_stem(name).eq_ignore_ascii_case("CodeBuddy")
-}
-
-/// 路径是否含独立目录分量 `CodeBuddy CN`（安装目录，不是国际版 `CodeBuddy`）。
+/// 路径是否含独立国内目录分量 `CodeBuddy CN` 或 `WorkBuddy Code CN`。
 fn path_contains_codebuddy_cn_dir(path: &str) -> bool {
-    path.split(['\\', '/'])
-        .any(|part| part.eq_ignore_ascii_case("CodeBuddy CN"))
+    path.split(['\\', '/']).any(|part| {
+        part.eq_ignore_ascii_case("CodeBuddy CN") || part.eq_ignore_ascii_case("WorkBuddy Code CN")
+    })
 }
 
-/// Windows CN 可执行文件：`CodeBuddy CN.exe`，或位于 `CodeBuddy CN\` 目录下的 `CodeBuddy.exe`。
-/// 国际版 `%LOCALAPPDATA%\Programs\CodeBuddy\CodeBuddy.exe` 不算。
+/// Windows CN 可执行文件：`CodeBuddy CN.exe` / `WorkBuddy Code CN.exe`，或位于国内目录下的
+/// `CodeBuddy.exe` / `WorkBuddy Code.exe`。国际目录与国际裸名一律不算（与国际版互斥）。
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 fn is_codebuddy_cn_windows_exe(path: &str) -> bool {
     if is_codebuddy_cn_image_name(path) {
         return true;
     }
-    is_plain_codebuddy_image_name(path) && path_contains_codebuddy_cn_dir(path)
+    let stem = windows_image_stem(path);
+    (stem.eq_ignore_ascii_case("CodeBuddy") || stem.eq_ignore_ascii_case("WorkBuddy Code"))
+        && path_contains_codebuddy_cn_dir(path)
 }
 
 fn persist_cn_app_cache(path: &Path) {
@@ -113,27 +113,43 @@ fn persist_cn_app_cache(path: &Path) {
     let _ = save_codebuddy_cn_app_cache(path);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 fn macos_cn_app_candidates(home: &Path) -> Vec<PathBuf> {
-    vec![
-        PathBuf::from("/Applications").join(MACOS_APP_NAME),
-        home.join("Applications").join(MACOS_APP_NAME),
-    ]
+    let mut out = Vec::with_capacity(MACOS_APP_NAMES.len() * 2);
+    for name in MACOS_APP_NAMES {
+        out.push(PathBuf::from("/Applications").join(name));
+        out.push(home.join("Applications").join(name));
+    }
+    out
 }
 
-#[cfg(target_os = "macos")]
+/// 缓存指向旧 `.app` 名且已不存在时，映射到同目录下的更名候选（绝不返回自身）。
+#[cfg(any(test, target_os = "macos"))]
+fn remap_renamed_macos_app(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?.to_str()?;
+    if !MACOS_APP_NAMES.contains(&file_name) {
+        return None;
+    }
+    let next = MACOS_APP_NAMES.iter().find(|name| *name != &file_name)?;
+    Some(path.parent()?.join(next))
+}
+
+#[cfg(any(test, target_os = "macos"))]
 fn macos_cn_main_patterns(resolved_app: Option<&Path>) -> Vec<String> {
     match resolved_app {
         Some(app) => vec![format!("{}/Contents/MacOS", app.display())],
-        None => vec!["CodeBuddy CN.app/Contents/MacOS".to_string()],
+        None => MACOS_APP_NAMES
+            .iter()
+            .map(|name| format!("{name}/Contents/MacOS"))
+            .collect(),
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 fn macos_cn_bundle_patterns(resolved_app: Option<&Path>) -> Vec<String> {
     match resolved_app {
         Some(app) => vec![app.display().to_string()],
-        None => vec!["CodeBuddy CN.app".to_string()],
+        None => MACOS_APP_NAMES.iter().map(|s| (*s).to_string()).collect(),
     }
 }
 
@@ -174,6 +190,12 @@ fn macos_cn_app_path_resolved() -> Option<PathBuf> {
         if process::is_app_bundle(&cached) {
             return Some(cached);
         }
+        if let Some(new_p) = remap_renamed_macos_app(&cached) {
+            if process::is_app_bundle(&new_p) {
+                persist_cn_app_cache(&new_p);
+                return Some(new_p);
+            }
+        }
         clear_codebuddy_cn_app_cache();
     }
     for p in macos_cn_app_candidates(&home_dir()) {
@@ -205,13 +227,17 @@ fn windows_cn_fallback_exe_candidates(
             out.push(p);
         }
     };
-    let folders = ["CodeBuddy CN"];
-    let exe_names = ["CodeBuddy CN.exe", "CodeBuddy.exe"];
+    // 显式 (目录, exe) 配对，全部满足 `is_codebuddy_cn_windows_exe`。
+    let installs = [
+        ("WorkBuddy Code CN", "WorkBuddy Code CN.exe"),
+        ("CodeBuddy CN", "CodeBuddy CN.exe"),
+        ("CodeBuddy CN", "CodeBuddy.exe"),
+        ("WorkBuddy Code CN", "CodeBuddy.exe"),
+        ("WorkBuddy Code CN", "WorkBuddy Code.exe"),
+    ];
     let mut push_install = |base: PathBuf| {
-        for folder in folders {
-            for exe in exe_names {
-                push(base.join(folder).join(exe));
-            }
+        for (folder, exe) in installs {
+            push(base.join(folder).join(exe));
         }
     };
     if let Some(local) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
@@ -272,10 +298,19 @@ fn is_existing_cn_exe(path: &Path) -> bool {
 #[cfg(target_os = "windows")]
 fn windows_cn_process_rows() -> Vec<process::WindowsProcessRow> {
     let self_pid = std::process::id();
-    let images = ["CodeBuddy CN.exe", "CodeBuddy.exe"]
-        .iter()
-        .map(|name| (*name).to_string())
-        .collect::<Vec<_>>();
+    // `WorkBuddy Code.exe` 也要枚举：它在 CN 安装目录下由 `keep_windows_cn_row` 放行
+    // （`is_codebuddy_cn_windows_exe` 认 CN 目录），与下方兜底配对里已有的
+    // `("WorkBuddy Code CN", "WorkBuddy Code.exe")` 对齐；裸名与国际目录仍被同一条过滤拒掉，
+    // 漏掉这一项会让「CN 目录下的 `WorkBuddy Code.exe`」在运行时被误判为未运行。
+    let images = [
+        "CodeBuddy CN.exe",
+        "WorkBuddy Code CN.exe",
+        "CodeBuddy.exe",
+        "WorkBuddy Code.exe",
+    ]
+    .iter()
+    .map(|name| (*name).to_string())
+    .collect::<Vec<_>>();
     // 无 WMI 首选：Toolhelp32 快照 + 映像名精确匹配（旧的 `Get-CimInstance Win32_Process`
     // 在 WMI 不可用 / 权限受限时整段返回空，容易误判「未运行」）。
     let snapshot = process::snapshot_rows_for_images(&images);
@@ -288,7 +323,12 @@ fn windows_cn_process_rows() -> Vec<process::WindowsProcessRow> {
     }
     // 兜底：tasklist 逐个映像名（快照不可用 / 句柄耗尽的环境）。
     let mut fallback = Vec::new();
-    for image in ["CodeBuddy CN.exe", "CodeBuddy.exe"] {
+    for image in [
+        "CodeBuddy CN.exe",
+        "WorkBuddy Code CN.exe",
+        "CodeBuddy.exe",
+        "WorkBuddy Code.exe",
+    ] {
         fallback.extend(process::windows_tasklist_image_rows(image));
     }
     fallback
@@ -309,7 +349,7 @@ fn windows_cn_registry_exe_candidates() -> Vec<PathBuf> {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $out = @()
-$names = @('CodeBuddy CN.exe', 'CodeBuddy.exe')
+$names = @('CodeBuddy CN.exe', 'WorkBuddy Code CN.exe', 'CodeBuddy.exe')
 $appHives = @(
   'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
   'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
@@ -337,13 +377,16 @@ foreach ($hive in $unHives) {
     if (-not $dn) { return }
     $dnl = [string]$dn
     if ($dnl -match 'workbuddy-shift') { return }
-    if ($dnl -notmatch 'CodeBuddy CN') { return }
+    if ($dnl -match 'WorkBuddy AI') { return }
+    if ($dnl -notmatch 'CodeBuddy CN|WorkBuddy Code CN') { return }
     $icon = $_.GetValue('DisplayIcon')
     if ($icon) { $out += [string]$icon }
     $loc = $_.GetValue('InstallLocation')
     if ($loc) {
       $out += [string](Join-Path $loc 'CodeBuddy CN.exe')
+      $out += [string](Join-Path $loc 'WorkBuddy Code CN.exe')
       $out += [string](Join-Path $loc 'CodeBuddy.exe')
+      $out += [string](Join-Path $loc 'WorkBuddy Code.exe')
     }
   }
 }

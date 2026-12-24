@@ -289,7 +289,7 @@ pub fn launch_codebuddy_cn() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let exe = windows_cn_exe_path_resolved().ok_or_else(|| {
-            "未找到 CodeBuddy CN 程序（尝试路径: %LOCALAPPDATA%\\Programs\\CodeBuddy CN\\CodeBuddy CN.exe）。请在 Windows 上打开 CodeBuddy CN 后重试。".to_string()
+            "未找到 CodeBuddy CN 程序（尝试路径: %LOCALAPPDATA%\\Programs\\WorkBuddy Code CN\\WorkBuddy Code CN.exe 或 %LOCALAPPDATA%\\Programs\\CodeBuddy CN\\CodeBuddy CN.exe）。请在 Windows 上打开 CodeBuddy CN 后重试。".to_string()
         })?;
         if !is_existing_cn_exe(&exe) {
             return Err(format!(

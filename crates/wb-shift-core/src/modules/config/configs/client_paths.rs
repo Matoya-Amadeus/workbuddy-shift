@@ -87,15 +87,14 @@ impl ClientSlot {
 
     /// 该 slot 认可的 exe 文件名（忽略大小写）。
     ///
-    /// 取值与本档位客户端自己的映像名口径一致（见 `variant.rs` 与
-    /// `codebuddy_cn_ide::is_codebuddy_cn_ide_windows_exe`）：国内版 IDE 允许
-    /// `CodeBuddy CN.exe` 与 `CodeBuddy.exe` 两种真实形态，国际版只认后者。
+    /// 取值与本档位客户端自己的映像名口径一致（见 `variant.rs` 与 IDE 模块映像名谓词）：
+    /// 5.1 更名后新旧全收（国内版 `CodeBuddy CN.exe` 仍在首位，提示文案示例不变）。
     pub fn accepted_exe_names(self) -> &'static [&'static str] {
         match self {
             Self::WorkbuddyCn => &["WorkBuddy.exe"],
             Self::WorkbuddyAi => &["WorkBuddyAI.exe"],
-            Self::CodebuddyIde => &["CodeBuddy.exe"],
-            Self::CodebuddyIdeCn => &["CodeBuddy CN.exe", "CodeBuddy.exe"],
+            Self::CodebuddyIde => &["CodeBuddy.exe", "WorkBuddy Code.exe"],
+            Self::CodebuddyIdeCn => &["CodeBuddy CN.exe", "CodeBuddy.exe", "WorkBuddy Code CN.exe"],
         }
     }
 }
@@ -574,5 +573,43 @@ mod tests {
         assert!(!is_absolute_client_path(""));
         assert!(is_app_bundle_path("/Applications/WorkBuddy.app"));
         assert!(!is_app_bundle_path("/Applications/WorkBuddy.exe"));
+    }
+
+    #[test]
+    fn classify_accepts_renamed_workbuddy_code_exe_names() {
+        assert_eq!(
+            ClientSlot::CodebuddyIdeCn.accepted_exe_names()[0],
+            "CodeBuddy CN.exe"
+        );
+        for (slot, raw) in [
+            (
+                ClientSlot::CodebuddyIde,
+                r"C:\Users\A\AppData\Local\Programs\WorkBuddy Code\WorkBuddy Code.exe",
+            ),
+            (ClientSlot::CodebuddyIde, "/Applications/WorkBuddy Code.app"),
+            (
+                ClientSlot::CodebuddyIdeCn,
+                r"C:\Users\A\AppData\Local\Programs\WorkBuddy Code CN\WorkBuddy Code CN.exe",
+            ),
+        ] {
+            let is_app = raw.ends_with(".app");
+            assert_eq!(
+                classify_client_path(slot, raw, true, true, !is_app, is_app),
+                ClientPathVerdict::Ok,
+                "{raw}"
+            );
+        }
+        // 国际版仍不认国内版裸 exe（反向保护）。
+        assert_eq!(
+            classify_client_path(
+                ClientSlot::CodebuddyIde,
+                r"C:\Tools\WorkBuddy Code CN\WorkBuddy Code CN.exe",
+                true,
+                true,
+                true,
+                false
+            ),
+            ClientPathVerdict::NameMismatch
+        );
     }
 }

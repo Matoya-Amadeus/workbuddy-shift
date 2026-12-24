@@ -47,8 +47,8 @@ fn read_intl_secret(user_data_dir: Option<&Path>) -> Result<Option<String>, Stri
 const STATE_FILE: &str = "codebuddy_ide.json";
 #[cfg(target_os = "macos")]
 const MACOS_BUNDLE_ID: &str = "com.tencent.codebuddy";
-#[cfg(target_os = "macos")]
-const MACOS_APP_NAME: &str = "CodeBuddy.app";
+#[cfg(any(test, target_os = "macos"))]
+const MACOS_APP_NAMES: [&str; 2] = ["WorkBuddy Code.app", "CodeBuddy.app"];
 
 fn state_path() -> PathBuf {
     store_dir().join(STATE_FILE)
@@ -97,29 +97,27 @@ fn windows_image_stem(name: &str) -> &str {
     }
 }
 
-/// 精确映像名：`CodeBuddy`（忽略 .exe / 路径 / 大小写）。
+/// 精确映像名：`CodeBuddy` 或 5.1 更名后的 `WorkBuddy Code`（忽略 .exe / 路径 / 大小写）。
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 fn is_codebuddy_ide_image_name(name: &str) -> bool {
-    windows_image_stem(name).eq_ignore_ascii_case("CodeBuddy")
+    let stem = windows_image_stem(name);
+    stem.eq_ignore_ascii_case("CodeBuddy") || stem.eq_ignore_ascii_case("WorkBuddy Code")
 }
 
-fn is_plain_codebuddy_image_name(name: &str) -> bool {
-    windows_image_stem(name).eq_ignore_ascii_case("CodeBuddy")
-}
-
-/// 路径是否含独立目录分量 `CodeBuddy CN`（国内 IDE，不是国际版 `CodeBuddy`）。
+/// 路径是否含独立国内版目录分量 `CodeBuddy CN` 或 `WorkBuddy Code CN`（不是国际版）。
 fn path_contains_codebuddy_cn_dir(path: &str) -> bool {
-    path.split(['\\', '/'])
-        .any(|part| part.eq_ignore_ascii_case("CodeBuddy CN"))
+    path.split(['\\', '/']).any(|part| {
+        part.eq_ignore_ascii_case("CodeBuddy CN") || part.eq_ignore_ascii_case("WorkBuddy Code CN")
+    })
 }
 
-/// Windows 国际 IDE：`CodeBuddy.exe`，且路径不含 `CodeBuddy CN`。
+/// Windows 国际 IDE：`CodeBuddy.exe` / `WorkBuddy Code.exe`，且路径不含国内版目录。
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 fn is_codebuddy_ide_windows_exe(path: &str) -> bool {
     if path_contains_codebuddy_cn_dir(path) {
         return false;
     }
-    is_codebuddy_ide_image_name(path) || is_plain_codebuddy_image_name(path)
+    is_codebuddy_ide_image_name(path)
 }
 
 fn persist_ide_app_cache(path: &Path) {
@@ -129,27 +127,43 @@ fn persist_ide_app_cache(path: &Path) {
     let _ = save_codebuddy_ide_app_cache(path);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 fn macos_ide_app_candidates(home: &Path) -> Vec<PathBuf> {
-    vec![
-        PathBuf::from("/Applications").join(MACOS_APP_NAME),
-        home.join("Applications").join(MACOS_APP_NAME),
-    ]
+    let mut out = Vec::with_capacity(MACOS_APP_NAMES.len() * 2);
+    for name in MACOS_APP_NAMES {
+        out.push(PathBuf::from("/Applications").join(name));
+        out.push(home.join("Applications").join(name));
+    }
+    out
 }
 
-#[cfg(target_os = "macos")]
+/// 缓存指向旧 `.app` 名且已不存在时，映射到同目录下的更名候选（绝不返回自身）。
+#[cfg(any(test, target_os = "macos"))]
+fn remap_renamed_macos_app(path: &Path) -> Option<PathBuf> {
+    let file_name = path.file_name()?.to_str()?;
+    if !MACOS_APP_NAMES.contains(&file_name) {
+        return None;
+    }
+    let next = MACOS_APP_NAMES.iter().find(|name| *name != &file_name)?;
+    Some(path.parent()?.join(next))
+}
+
+#[cfg(any(test, target_os = "macos"))]
 fn macos_ide_main_patterns(resolved_app: Option<&Path>) -> Vec<String> {
     match resolved_app {
         Some(app) => vec![format!("{}/Contents/MacOS", app.display())],
-        None => vec!["CodeBuddy.app/Contents/MacOS".to_string()],
+        None => MACOS_APP_NAMES
+            .iter()
+            .map(|name| format!("{name}/Contents/MacOS"))
+            .collect(),
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(test, target_os = "macos"))]
 fn macos_ide_bundle_patterns(resolved_app: Option<&Path>) -> Vec<String> {
     match resolved_app {
         Some(app) => vec![app.display().to_string()],
-        None => vec!["CodeBuddy.app".to_string()],
+        None => MACOS_APP_NAMES.iter().map(|s| (*s).to_string()).collect(),
     }
 }
 
@@ -190,6 +204,12 @@ fn macos_ide_app_path_resolved() -> Option<PathBuf> {
         if process::is_app_bundle(&cached) {
             return Some(cached);
         }
+        if let Some(new_p) = remap_renamed_macos_app(&cached) {
+            if process::is_app_bundle(&new_p) {
+                persist_ide_app_cache(&new_p);
+                return Some(new_p);
+            }
+        }
         clear_codebuddy_ide_app_cache();
     }
     for p in macos_ide_app_candidates(&home_dir()) {
@@ -221,13 +241,14 @@ fn windows_ide_fallback_exe_candidates(
             out.push(p);
         }
     };
-    let folders = ["CodeBuddy"];
-    let exe_names = ["CodeBuddy.exe", "CodeBuddy.exe"];
+    // 显式 (目录, exe) 配对：避免把 WorkBuddy Code 目录与 CodeBuddy.exe 混配。
+    let installs = [
+        ("WorkBuddy Code", "WorkBuddy Code.exe"),
+        ("CodeBuddy", "CodeBuddy.exe"),
+    ];
     let mut push_install = |base: PathBuf| {
-        for folder in folders {
-            for exe in exe_names {
-                push(base.join(folder).join(exe));
-            }
+        for (folder, exe) in installs {
+            push(base.join(folder).join(exe));
         }
     };
     if let Some(local) = local_appdata.map(str::trim).filter(|s| !s.is_empty()) {
@@ -293,7 +314,11 @@ fn windows_ide_process_rows() -> Vec<process::WindowsProcessRow> {
     let self_pid = std::process::id();
     // 无 WMI 首选：Toolhelp32 快照 + 映像名精确匹配（旧的 `Get-CimInstance Win32_Process`
     // 在 WMI 不可用 / 权限受限时整段返回空，容易误判「未运行」）。
-    let snapshot = process::snapshot_rows_for_images(&["CodeBuddy.exe".to_string()]);
+    let images = ["CodeBuddy.exe", "WorkBuddy Code.exe"]
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect::<Vec<_>>();
+    let snapshot = process::snapshot_rows_for_images(&images);
     let kept: Vec<_> = snapshot
         .into_iter()
         .filter(|row| row.pid != self_pid && keep_windows_ide_row(row))
@@ -301,8 +326,12 @@ fn windows_ide_process_rows() -> Vec<process::WindowsProcessRow> {
     if !kept.is_empty() {
         return kept;
     }
-    // 兜底：tasklist 映像名（快照不可用 / 句柄耗尽的环境）。
-    process::windows_tasklist_image_rows("CodeBuddy.exe")
+    // 兜底：tasklist 逐个映像名（快照不可用 / 句柄耗尽的环境）。
+    let mut fallback = Vec::new();
+    for image in ["CodeBuddy.exe", "WorkBuddy Code.exe"] {
+        fallback.extend(process::windows_tasklist_image_rows(image));
+    }
+    fallback
         .into_iter()
         .filter(|row| row.pid != self_pid && keep_windows_ide_row(row))
         .collect()
@@ -320,7 +349,7 @@ fn windows_ide_registry_exe_candidates() -> Vec<PathBuf> {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $out = @()
-$names = @('CodeBuddy.exe', 'CodeBuddy.exe')
+$names = @('CodeBuddy.exe', 'WorkBuddy Code.exe')
 $appHives = @(
   'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
   'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
@@ -348,14 +377,15 @@ foreach ($hive in $unHives) {
     if (-not $dn) { return }
     $dnl = [string]$dn
     if ($dnl -match 'workbuddy-shift') { return }
-    if ($dnl -match 'CodeBuddy CN') { return }
-    if ($dnl -notmatch 'CodeBuddy') { return }
+    if ($dnl -match 'WorkBuddy AI') { return }
+    if ($dnl -match 'CodeBuddy CN|WorkBuddy Code CN') { return }
+    if ($dnl -notmatch 'CodeBuddy|WorkBuddy Code') { return }
     $icon = $_.GetValue('DisplayIcon')
     if ($icon) { $out += [string]$icon }
     $loc = $_.GetValue('InstallLocation')
     if ($loc) {
       $out += [string](Join-Path $loc 'CodeBuddy.exe')
-      $out += [string](Join-Path $loc 'CodeBuddy.exe')
+      $out += [string](Join-Path $loc 'WorkBuddy Code.exe')
     }
   }
 }

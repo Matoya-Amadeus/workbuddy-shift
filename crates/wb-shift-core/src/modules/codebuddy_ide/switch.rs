@@ -287,7 +287,7 @@ pub fn launch_codebuddy_ide() -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         let exe = windows_ide_exe_path_resolved().ok_or_else(|| {
-            "未找到 CodeBuddy 程序（尝试路径: %LOCALAPPDATA%\\Programs\\CodeBuddy\\CodeBuddy.exe）。请在 Windows 上打开 CodeBuddy 后重试。".to_string()
+            "未找到 CodeBuddy 程序（尝试路径: %LOCALAPPDATA%\\Programs\\WorkBuddy Code\\WorkBuddy Code.exe 或 %LOCALAPPDATA%\\Programs\\CodeBuddy\\CodeBuddy.exe）。请在 Windows 上打开 CodeBuddy 后重试。".to_string()
         })?;
         if !is_existing_ide_exe(&exe) {
             return Err(format!(
