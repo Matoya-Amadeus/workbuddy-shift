@@ -238,7 +238,9 @@ fn tool_categories(
                 .file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|name| {
-                    name.starts_with("workbuddy-desktop") && name.ends_with(".info")
+                    (name.starts_with("workbuddy-desktop") && name.ends_with(".info"))
+                        || name.starts_with("workbuddy-login-")
+                        || name.starts_with("ide-login-")
                 });
             if is_login_backup && path.is_file() {
                 login_units.push(Unit {

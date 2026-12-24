@@ -1,0 +1,402 @@
+//! 「在 CodeBuddy IDE 中登录该账号」的登录前准备（切号被拦后的恢复辅助入口）。
+//!
+//! 与 [`super::client_login::prepare_workbuddy_login`] 同构，但官方 IDE 的本地登录态
+//! 存在 `state.vscdb` 的 `ItemTable` 中：
+//! 1. 若 IDE 当前 live 已是目标账号 → 只打开/聚焦，不动登录态；
+//! 2. 关闭 IDE；
+//! 3. 备份 `state.vscdb`（含 `-wal` / `-shm`），只删 1–2 条 auth secret 行（等价官方
+//!    `revokeServerSession: false` 本地登出：不吊销服务端会话）；
+//! 4. 重新启动 IDE —— 无登录态 → 登录页；任一步失败恢复备份、尽量重开 IDE 并如实报告。
+//!
+//! 范围说明：本模块**不**保存 IDE 登录态快照（原 #130 的 `cnide-*` 明文快照属于
+//! owner v2 交接体系，见 #143），也不登记所有权槽位；目标是「本地登出后打开登录页
+//! 扫码一次」的辅助工具，不是免登，且不新增明文 refresh token 文件。
+//!
+//! 依据：CodeBuddy CN `main.js::AuthMainService.logout` 只 `storageService.remove`
+//! 当前/旧 key，`revokeServerSession` 默认 false；`getStorageKey()` 与 Shift 的
+//! `secret_storage_item_key_for` 同格式。
+
+use std::path::{Path, PathBuf};
+
+use serde_json::{json, Value};
+
+use crate::modules::variant::WbVariant;
+use crate::modules::{
+    account, auth_file, codebuddy_cn_ide, codebuddy_ide, config, vscode_cn_inject,
+};
+
+/// 当前 IDE 登录态 uid（CN / 国际版各自探测）。
+fn active_ide_uid(flavor: vscode_cn_inject::CodeBuddyIdeFlavor) -> Option<String> {
+    match flavor {
+        vscode_cn_inject::CodeBuddyIdeFlavor::Cn => codebuddy_cn_ide::active_cn_ide_uid(),
+        vscode_cn_inject::CodeBuddyIdeFlavor::Intl => codebuddy_ide::active_intl_ide_uid(),
+    }
+}
+
+fn ide_running(flavor: vscode_cn_inject::CodeBuddyIdeFlavor) -> bool {
+    match flavor {
+        vscode_cn_inject::CodeBuddyIdeFlavor::Cn => codebuddy_cn_ide::is_codebuddy_cn_running(),
+        vscode_cn_inject::CodeBuddyIdeFlavor::Intl => codebuddy_ide::is_codebuddy_ide_running(),
+    }
+}
+
+fn close_ide(flavor: vscode_cn_inject::CodeBuddyIdeFlavor) -> Result<(), String> {
+    match flavor {
+        vscode_cn_inject::CodeBuddyIdeFlavor::Cn => codebuddy_cn_ide::close_codebuddy_cn(20),
+        vscode_cn_inject::CodeBuddyIdeFlavor::Intl => codebuddy_ide::close_codebuddy_ide(20),
+    }
+}
+
+fn launch_ide(flavor: vscode_cn_inject::CodeBuddyIdeFlavor) -> Result<(), String> {
+    match flavor {
+        vscode_cn_inject::CodeBuddyIdeFlavor::Cn => codebuddy_cn_ide::launch_codebuddy_cn(),
+        vscode_cn_inject::CodeBuddyIdeFlavor::Intl => codebuddy_ide::launch_codebuddy_ide(),
+    }
+}
+
+fn flavor_label(flavor: vscode_cn_inject::CodeBuddyIdeFlavor) -> &'static str {
+    match flavor {
+        vscode_cn_inject::CodeBuddyIdeFlavor::Cn => "cn",
+        vscode_cn_inject::CodeBuddyIdeFlavor::Intl => "intl",
+    }
+}
+
+/// `state.vscdb` 及 WAL/SHM 的备份与回滚记录（只复制，不改动原文件）。
+pub(super) struct StateDbBackup {
+    /// `(原路径, 备份路径)`：备份时存在的文件。
+    pairs: Vec<(PathBuf, PathBuf)>,
+    /// 备份时不存在的伴随文件（-wal / -shm）：回滚时应清掉可能出现的残留。
+    absent: Vec<PathBuf>,
+}
+
+impl StateDbBackup {
+    pub(super) fn create(
+        db: Option<&Path>,
+        backup_dir: &Path,
+        stamp: &str,
+    ) -> Result<Self, String> {
+        let Some(db) = db else {
+            return Ok(Self {
+                pairs: Vec::new(),
+                absent: Vec::new(),
+            });
+        };
+        std::fs::create_dir_all(backup_dir)
+            .map_err(|error| format!("创建 IDE 登录态备份目录失败：{error}"))?;
+        let db_name = db
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("state.vscdb");
+        let mut pairs = Vec::new();
+        let mut absent = Vec::new();
+        for (suffix, path) in [
+            ("", db.to_path_buf()),
+            ("-wal", append_suffix(db, "-wal")),
+            ("-shm", append_suffix(db, "-shm")),
+        ] {
+            let backup = backup_dir.join(format!("{stamp}-{suffix}{db_name}"));
+            if path.exists() {
+                std::fs::copy(&path, &backup).map_err(|error| {
+                    format!("备份 IDE 登录态文件失败（{}）：{error}", path.display())
+                })?;
+                pairs.push((path, backup));
+            } else {
+                absent.push(path);
+            }
+        }
+        Ok(Self { pairs, absent })
+    }
+
+    /// 恢复原状；任何 copy/remove 失败都收集并返回 `Err`，不静默吞掉。
+    pub(super) fn restore(&self) -> Result<(), String> {
+        let mut errors: Vec<String> = Vec::new();
+        for (original, backup) in self.pairs.iter().rev() {
+            if let Some(parent) = original.parent() {
+                if let Err(error) = std::fs::create_dir_all(parent) {
+                    errors.push(format!("创建目录失败（{}）：{error}", parent.display()));
+                    continue;
+                }
+            }
+            if !backup.exists() {
+                errors.push(format!("备份文件不存在（{}）", backup.display()));
+                continue;
+            }
+            if let Err(error) = std::fs::copy(backup, original) {
+                errors.push(format!(
+                    "恢复登录态文件失败（{} → {}）：{error}",
+                    backup.display(),
+                    original.display()
+                ));
+            }
+        }
+        for path in &self.absent {
+            if !path.exists() {
+                continue;
+            }
+            if let Err(error) = std::fs::remove_file(path) {
+                errors.push(format!(
+                    "清理回滚残留文件失败（{}）：{error}",
+                    path.display()
+                ));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("；"))
+        }
+    }
+
+    /// 删除备份副本（成功启动登录页后调用，避免整库副本长期留在 `backups/`）。
+    pub(super) fn discard(&self) -> Result<(), String> {
+        let mut errors: Vec<String> = Vec::new();
+        for (_, backup) in &self.pairs {
+            if !backup.exists() {
+                continue;
+            }
+            if let Err(error) = std::fs::remove_file(backup) {
+                errors.push(format!("清理备份失败（{}）：{error}", backup.display()));
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("；"))
+        }
+    }
+}
+
+fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// 失败回滚：恢复备份（失败如实报告）→ 若 IDE 之前正在运行则尝试重开。
+///
+/// 返回拼好的用户可见错误：原始失败原因 + 回滚结果 + 重开结果；绝不把失败说成成功。
+fn rollback_and_describe(
+    backup: &StateDbBackup,
+    flavor: vscode_cn_inject::CodeBuddyIdeFlavor,
+    was_running: bool,
+    original: String,
+) -> String {
+    let mut message = original;
+    match backup.restore() {
+        Ok(()) => {
+            message.push_str("；已恢复原登录态备份");
+            // 回滚成功后备份副本已无保留价值（备份自身的副本）；清理失败不掩盖主错误，
+            // 残留文件由存储管理页「登录态备份」分类兜底清理（前缀已登记）。
+            let _ = backup.discard();
+        }
+        Err(error) => {
+            message.push_str(&format!(
+                "；且恢复原登录态失败：{error}（备份仍保留在 {}）",
+                backup
+                    .pairs
+                    .first()
+                    .map(|(_, backup)| backup.display().to_string())
+                    .unwrap_or_default()
+            ));
+        }
+    }
+    if was_running {
+        match launch_ide(flavor) {
+            Ok(()) => message.push_str("；已重新打开 IDE"),
+            Err(error) => message.push_str(&format!("；且重新打开 IDE 失败：{error}")),
+        }
+    }
+    message
+}
+
+/// 切号被拦在「CodeBuddy IDE 中尚未登录该账号」时调用：退出 IDE 当前账号并打开登录页。
+///
+/// 返回不含任何令牌：`{ ok, alreadyLoggedIn, kind, variant, previousAccount,
+/// previousSnapshotSaved, removedSecretRows, backupCleaned }`。
+pub fn prepare_codebuddy_ide_login(account_id: &str) -> Result<Value, String> {
+    let acc =
+        account::find_account(account_id).ok_or_else(|| format!("账号不存在: {account_id}"))?;
+    let uid = account::get_str(&acc, "uid").unwrap_or_default();
+    if uid.trim().is_empty() {
+        return Err("账号缺少 uid，无法在 CodeBuddy IDE 中登录".to_string());
+    }
+    let variant = account::variant_of(&acc);
+    let flavor = match variant {
+        WbVariant::Cn => vscode_cn_inject::CodeBuddyIdeFlavor::Cn,
+        WbVariant::Ai => vscode_cn_inject::CodeBuddyIdeFlavor::Intl,
+    };
+
+    // 目标已是 IDE 当前 live 账号：只打开 / 聚焦，不动登录态。
+    let active_uid = active_ide_uid(flavor);
+    if active_uid.as_deref().map(str::trim) == Some(uid.trim()) {
+        crate::modules::launcher::open(
+            crate::modules::launcher::ClientKind::CodebuddyIde,
+            variant,
+        )?;
+        return Ok(json!({
+            "ok": true,
+            "alreadyLoggedIn": true,
+            "kind": "codebuddy-ide",
+            "variant": variant.as_str(),
+            "previousAccount": "",
+            "previousSnapshotSaved": false,
+            "removedSecretRows": 0,
+            "backupCleaned": true,
+        }));
+    }
+
+    // 当前 live 账号用于回执展示（不保存快照；原 IDE 登录态由官方本地登出流程清除）。
+    let previous = active_uid.as_deref().and_then(|current| {
+        let current = current.trim();
+        account::load_accounts().into_iter().find(|candidate| {
+            account::variant_of(candidate) == variant
+                && account::get_str(candidate, "uid")
+                    .map(|candidate_uid| candidate_uid.trim() == current)
+                    .unwrap_or(false)
+        })
+    });
+    let previous_account = previous
+        .as_ref()
+        .map(account::account_display_name)
+        .unwrap_or_default();
+
+    // 凭据写锁覆盖「关 IDE → 备份 → 删 auth 行 → 重启」全程：与刷新/切号共用同一把锁。
+    let _credential_lock = auth_file::try_acquire_credential_write_lock()?;
+
+    // 关闭 IDE（未运行则跳过）。
+    let was_running = ide_running(flavor);
+    if was_running {
+        close_ide(flavor)?;
+    }
+
+    // 备份 state.vscdb(+wal/shm)，只删登录 secret 行（不吊销服务端会话）。
+    let stamp = format!(
+        "ide-login-{}-{}-{}",
+        flavor_label(flavor),
+        config::now_ms(),
+        std::process::id()
+    );
+    let backup_dir = config::store_dir().join("backups");
+    let db = vscode_cn_inject::existing_state_db_path_for(flavor.target(), None);
+    let backup = StateDbBackup::create(db.as_deref(), &backup_dir, &stamp)?;
+    let removed = match vscode_cn_inject::remove_auth_secret_rows_for(flavor.target(), None) {
+        Ok(keys) => keys,
+        Err(error) => {
+            return Err(rollback_and_describe(
+                &backup,
+                flavor,
+                was_running,
+                format!("删除 IDE 本地登录态失败：{error}"),
+            ));
+        }
+    };
+
+    // 启动 IDE —— 无登录态 → 登录页；启动失败恢复备份并重开 IDE（如实报告）。
+    if let Err(error) = launch_ide(flavor) {
+        return Err(rollback_and_describe(
+            &backup,
+            flavor,
+            was_running,
+            format!("无法启动 CodeBuddy IDE 登录页：{error}"),
+        ));
+    }
+
+    // 成功打开登录页：清理整库备份副本（含旧 secret 行，不能长期留在 backups/）。
+    let backup_cleaned = backup.discard().is_ok();
+
+    Ok(json!({
+        "ok": true,
+        "alreadyLoggedIn": false,
+        "kind": "codebuddy-ide",
+        "variant": variant.as_str(),
+        "previousAccount": previous_account,
+        "previousSnapshotSaved": false,
+        "removedSecretRows": removed.len(),
+        "backupCleaned": backup_cleaned,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prepare_codebuddy_ide_login_rejects_unknown_account() {
+        let error = prepare_codebuddy_ide_login("no-such-account-id").expect_err("未知账号应拒绝");
+        assert!(error.contains("账号不存在"), "{error}");
+    }
+
+    /// WAL 真帧：未 checkpoint 的 WAL 帧必须随备份一起恢复，否则恢复后的库会缺行。
+    #[test]
+    fn state_db_backup_restores_uncheckpointed_wal_frames() {
+        let root =
+            std::env::temp_dir().join(format!("wb-ide-db-wal-{}", uuid::Uuid::new_v4().simple()));
+        let db = root.join("state.vscdb");
+        let backup_dir = root.join("backups");
+        std::fs::create_dir_all(&root).expect("建目录");
+        {
+            let writer = rusqlite::Connection::open(&db).expect("打开 writer");
+            writer
+                .pragma_update(None, "journal_mode", "WAL")
+                .expect("WAL 模式");
+            writer
+                .pragma_update(None, "wal_autocheckpoint", 0)
+                .expect("关自动 checkpoint");
+            writer
+                .execute_batch(
+                    "CREATE TABLE ItemTable (key TEXT PRIMARY KEY, value TEXT);\
+                     INSERT INTO ItemTable (key, value) VALUES ('auth-key', 'auth-value');\
+                     INSERT INTO ItemTable (key, value) VALUES ('draft-key', 'draft-value');",
+                )
+                .expect("写入行");
+            // 在连接仍打开、WAL 帧尚未 checkpoint 的现场做备份：证明备份副本包含 -wal 帧。
+            let wal = append_suffix(&db, "-wal");
+            assert!(
+                wal.exists() && std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0) > 0,
+                "夹具必须真的把 WAL 帧写进 -wal 文件"
+            );
+
+            let backup = StateDbBackup::create(Some(&db), &backup_dir, "stamp").expect("备份");
+            assert_eq!(backup.pairs.len(), 3, "db / wal / shm 都应被备份");
+            drop(writer);
+
+            // 模拟备份后被改动/丢失：删除原库及伴随文件，再从备份恢复。
+            let _ = std::fs::remove_file(&db);
+            let _ = std::fs::remove_file(append_suffix(&db, "-wal"));
+            let _ = std::fs::remove_file(append_suffix(&db, "-shm"));
+            backup.restore().expect("回滚应成功");
+
+            let restored = rusqlite::Connection::open(&db).expect("打开恢复库");
+            let mut stmt = restored
+                .prepare("SELECT key FROM ItemTable ORDER BY key")
+                .expect("prepare");
+            let keys: Vec<String> = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .expect("query")
+                .filter_map(Result::ok)
+                .collect();
+            assert_eq!(keys, vec!["auth-key", "draft-key"], "WAL 帧里的行必须恢复");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_db_backup_restore_reports_errors_instead_of_swallowing_them() {
+        let root = std::env::temp_dir().join(format!(
+            "wb-ide-db-restore-err-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).expect("建目录");
+        let original = root.join("state.vscdb");
+        let missing_backup = root.join("missing.db");
+        let backup = StateDbBackup {
+            pairs: vec![(original, missing_backup)],
+            absent: Vec::new(),
+        };
+        let error = backup
+            .restore()
+            .expect_err("备份缺失时恢复必须报错，不能静默成功");
+        assert!(error.contains("备份文件不存在"), "{error}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

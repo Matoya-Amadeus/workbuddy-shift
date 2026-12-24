@@ -18,6 +18,30 @@ export interface OpenClientResult {
   appPath: string | null;
 }
 
+/**
+ * 「在官方客户端中登录该账号」的登录页准备结果（不含 token）。
+ *
+ * 仅作为切号被拦后的恢复辅助：退出客户端当前账号并重新打开到登录页；若客户端当前
+ * 登录的正是目标账号，只聚焦不退出（`alreadyLoggedIn: true`）。
+ */
+export interface PrepareClientLoginResult {
+  ok: boolean;
+  alreadyLoggedIn: boolean;
+  kind: "workbuddy" | "codebuddy-ide";
+  /** 目标账号所属档位（`cn` / `ai`）。 */
+  variant: string;
+  /** 被退出登录的原账号展示名（无受管账号时为空串）。 */
+  previousAccount: string;
+  /** 桌面端：是否先保存了原账号的登录态快照（`credential-owner-handoffs`）。 */
+  previousSnapshotSaved: boolean;
+  /** 桌面端：移开的认证文件数量。 */
+  movedAuthFiles?: number;
+  /** IDE：删除的本地 auth secret 行数（当前 key + 旧 key）。 */
+  removedSecretRows?: number;
+  /** 登录页打开后是否已清理本次备份副本。 */
+  backupCleaned?: boolean;
+}
+
 export interface CodeBuddyCliStatus {
   configured: boolean;
   authMode?: "settings-env" | "api-key-helper";
