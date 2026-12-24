@@ -98,6 +98,11 @@ pub(super) fn build_statistics(
         for pair in snapshots.windows(2) {
             let previous = &pair[0];
             let current = &pair[1];
+            // 口径签名变了（如旧明细求和 → 官方 summary）：这一对只换基线，差值是口径差
+            // 不是消耗，跳过不计（否则升级/回退瞬间会把 500 口径差记成消耗）。
+            if previous.basis != current.basis {
+                continue;
+            }
             let amount = previous.remaining - current.remaining;
             if amount <= f64::EPSILON {
                 continue;

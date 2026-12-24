@@ -30,6 +30,7 @@ fn snap(ts: i64, remaining: f64) -> Value {
         100.0,
         remaining,
         WbVariant::Cn,
+        "resources",
     )
 }
 
@@ -41,6 +42,7 @@ fn snap_variant(ts: i64, remaining: f64, variant: WbVariant) -> Value {
         100.0,
         remaining,
         variant,
+        "resources",
     )
 }
 
@@ -292,6 +294,7 @@ fn same_value_is_suppressed_only_inside_the_short_window() {
         100.0,
         100.0,
         now,
+        "resources",
     ));
     assert!(should_suppress_duplicate(
         &[snap(now - CREDIT_SNAPSHOT_DEDUPE_WINDOW_MS + 1, 100.0)],
@@ -299,6 +302,7 @@ fn same_value_is_suppressed_only_inside_the_short_window() {
         100.0,
         100.0,
         now,
+        "resources",
     ));
 }
 
@@ -352,4 +356,134 @@ fn coverage_windows_boundary() {
     assert!(coverage_windows(Some(month_start), today).2);
     assert!(!coverage_windows(Some(month_start + ChronoDuration::days(1)), today).2);
     assert_eq!(coverage_windows(Some(month_start), today).0, 20);
+}
+
+// ---------------------------------------------------------------------------
+// 余额口径签名（basis）：跨口径只换基线、不计消耗
+// ---------------------------------------------------------------------------
+
+fn snap_basis(ts: i64, remaining: f64, basis: &str) -> Value {
+    snapshot_value(
+        ts,
+        "account-1",
+        "one@example.com",
+        100.0,
+        remaining,
+        WbVariant::Cn,
+        basis,
+    )
+}
+
+/// 旧快照缺 `basis` 字段：按 `resources`（旧明细求和口径）解释（零迁移）。
+#[test]
+fn legacy_snapshots_without_basis_default_to_resources() {
+    let legacy = json!({
+        "ts": at_local_date(0, 12),
+        "accountId": "account-1",
+        "accountName": "one@example.com",
+        "total": 100.0,
+        "remaining": 90.0,
+    });
+    assert!(legacy.get("basis").is_none());
+    assert_eq!(
+        snapshot_from_value(&legacy).expect("旧快照仍可解析").basis,
+        "resources"
+    );
+    // 两条旧口径快照照常计消耗
+    let now = at_local_date(0, 12);
+    let stats = build_statistics(
+        &[
+            json!({
+                "ts": now - 60_000,
+                "accountId": "account-1",
+                "accountName": "one@example.com",
+                "total": 100.0,
+                "remaining": 100.0,
+            }),
+            legacy,
+        ],
+        &[],
+        &[],
+        now,
+    );
+    assert_eq!(stats["summary"]["usageToday"], 10.0);
+}
+
+/// 跨口径（旧 resources → 新 summary）只换基线：口径差（如少计 500 体验包）不得记成消耗；
+/// 同口径内的下降照常计；currentRemaining 取最新快照（summary 口径）。
+#[test]
+fn basis_change_resets_baseline_without_fake_usage() {
+    let now = at_local_date(0, 12);
+    let legacy = json!({
+        "ts": now - 120_000,
+        "accountId": "account-1",
+        "accountName": "one@example.com",
+        "total": 21283.0,
+        "remaining": 11215.61,
+    });
+    let summary_first = snap_basis(now - 60_000, 10817.76, "summary");
+    let accounts = [json!({
+        "id": "account-1", "variant": "cn", "email": "one@example.com"
+    })];
+    let stats = build_statistics(
+        &[legacy.clone(), summary_first.clone()],
+        &[],
+        &accounts,
+        now,
+    );
+    assert_eq!(
+        stats["summary"]["usageToday"], 0.0,
+        "跨口径的 500 差不计为消耗"
+    );
+    assert_eq!(stats["summary"]["usage7Days"], 0.0);
+    assert_eq!(stats["summary"]["usageThisMonth"], 0.0);
+    assert_eq!(stats["events"].as_array().expect("events").len(), 0);
+    assert!(
+        (stats["accounts"][0]["currentRemaining"]
+            .as_f64()
+            .expect("currentRemaining")
+            - 10817.76)
+            .abs()
+            < 1e-6,
+        "currentRemaining 取最新快照（summary 口径）: {}",
+        stats["accounts"][0]
+    );
+
+    let next = snap_basis(now, 10800.0, "summary");
+    let stats = build_statistics(&[legacy, summary_first, next], &[], &accounts, now);
+    let today = stats["summary"]["usageToday"].as_f64().expect("usageToday");
+    assert!((today - 17.76).abs() < 1e-6, "同口径下降按实际计：{today}");
+    let events = stats["events"].as_array().expect("events");
+    assert_eq!(events.len(), 1);
+    let amount = events[0]["amount"].as_f64().expect("amount");
+    assert!((amount - 17.76).abs() < 1e-6);
+}
+
+/// 口径来回切（summary → resources → summary）：两个边界对都不计消耗，只在同口径对里计。
+#[test]
+fn basis_flip_back_and_forth_never_counts_boundary_delta() {
+    let now = at_local_date(0, 12);
+    let a = snap_basis(now - 180_000, 10817.76, "summary");
+    let b = snap_basis(now - 120_000, 11317.76, "resources");
+    let c = snap_basis(now - 60_000, 10817.76, "summary");
+    let d = snap_basis(now, 10800.0, "summary");
+    let stats = build_statistics(&[a, b, c, d], &[], &[], now);
+    let today = stats["summary"]["usageToday"].as_f64().expect("usageToday");
+    assert!((today - 17.76).abs() < 1e-6, "只有同口径对计消耗：{today}");
+    assert_eq!(stats["events"].as_array().expect("events").len(), 1);
+}
+
+/// 去重把 basis 纳入比较：同值但口径不同不能吞掉新基线快照。
+#[test]
+fn dedupe_does_not_suppress_same_value_across_basis_change() {
+    let now = at_local_date(0, 12);
+    let existing = vec![snap_basis(now - 60_000, 100.0, "summary")];
+    assert!(
+        should_suppress_duplicate(&existing, "account-1", 100.0, 100.0, now, "summary"),
+        "同值同口径在窗口内抑制"
+    );
+    assert!(
+        !should_suppress_duplicate(&existing, "account-1", 100.0, 100.0, now, "resources"),
+        "同值不同口径不得抑制（必须写入新基线）"
+    );
 }

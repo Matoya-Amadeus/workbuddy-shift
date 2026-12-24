@@ -94,10 +94,10 @@ pub(crate) async fn get_credit_expiry_for_trigger(
     }
 
     let responses = fetch_new_resource_responses(account, trigger).await;
-    if let Some(resources) =
+    if let Some(normalized) =
         normalized_new_resources(&responses.summary, &responses.paid, &responses.free, now)
     {
-        return credit_result(account, resources, now);
+        return credit_result_from_normalized(account, normalized, now);
     }
 
     // 旧接口回退必须复用三路请求已刷新过的账号，避免再次拿原始 refresh token
@@ -156,6 +156,7 @@ mod tests {
 
     include!("tests/fixtures.rs");
     include!("tests/resources.rs");
+    include!("tests/summary_basis.rs");
     include!("tests/http.rs");
     include!("tests/failure.rs");
     include!("tests/missing_credentials.rs");
