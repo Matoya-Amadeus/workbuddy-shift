@@ -318,21 +318,22 @@ async fn fetch_manifest_version(
     let first = urls.first().cloned().unwrap_or_default();
     let second = urls.get(1).cloned().unwrap_or_default();
     let third = urls.get(2).cloned().unwrap_or_default();
-    let (a, b, c) = tokio::join!(
-        fetch_manifest_at(first, proxy.clone(), false),
-        fetch_manifest_at(
-            second,
-            proxy.clone(),
-            manifest_uses_direct_fallback(1, has_explicit_proxy),
-        ),
-        fetch_manifest_at(third, proxy, false),
-    );
+    // 用 JoinSet 等「最先成功」的候选：某一路超时不会把已成功的另一路拖到超时才返回。
+    let mut set = tokio::task::JoinSet::new();
+    for (index, url) in [first, second, third].into_iter().enumerate() {
+        let proxy = proxy.clone();
+        let direct = manifest_uses_direct_fallback(index, has_explicit_proxy);
+        set.spawn(async move { fetch_manifest_at(url, proxy, direct).await });
+    }
     let mut errors = Vec::new();
-    for result in [a, b, c] {
-        match result {
-            Ok(value) => return Ok(value),
-            Err(error) if !error.is_empty() => errors.push(error),
-            Err(_) => {}
+    while let Some(joined) = set.join_next().await {
+        match joined {
+            Ok(Ok(value)) => {
+                set.abort_all();
+                return Ok(value);
+            }
+            Ok(Err(error)) if !error.is_empty() => errors.push(error),
+            Ok(Err(_)) | Err(_) => {}
         }
     }
     if errors.is_empty() {
