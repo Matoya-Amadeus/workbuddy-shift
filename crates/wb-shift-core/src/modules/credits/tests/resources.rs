@@ -198,7 +198,7 @@
 
     #[test]
     fn partial_new_success_returns_available_resources() {
-        let resources = normalized_new_resources(
+        let normalized = normalized_new_resources(
             &json!({"code": 500, "message": "summary failed"}),
             &json!({"code": 0, "data": {"Accounts": []}}),
             &json!({
@@ -213,31 +213,34 @@
         )
         .expect("合法空 paid 和可用 free 明细应视为部分成功");
 
-        assert_eq!(resources.len(), 1);
-        assert_eq!(resources[0]["packageCode"], "free");
-        assert_eq!(resources[0]["remaining"], 75.0);
+        assert!(normalized.balance.is_none(), "summary 失败 → 余额回退明细求和");
+        assert_eq!(normalized.resources.len(), 1);
+        assert_eq!(normalized.resources[0]["packageCode"], "free");
+        assert_eq!(normalized.resources[0]["remaining"], 75.0);
     }
 
     #[test]
     fn valid_empty_new_arrays_do_not_trigger_legacy_fallback() {
-        let resources = normalized_new_resources(
+        let normalized = normalized_new_resources(
             &json!({"code": 0, "data": {"Packages": []}}),
             &json!({"code": 0, "data": {"Accounts": []}}),
             &json!({"code": 0, "data": {"Accounts": []}}),
             1_800_000_000_000,
-        );
-        assert_eq!(resources, Some(Vec::new()));
+        )
+        .expect("空 Packages 仍属部分成功，不触发 legacy 回退");
+        assert!(normalized.resources.is_empty());
+        assert!(normalized.balance.is_none(), "空 Packages 视为 summary 未提供");
     }
 
     #[test]
     fn all_invalid_new_responses_require_legacy_fallback() {
-        let resources = normalized_new_resources(
+        let normalized = normalized_new_resources(
             &json!({"code": 500, "message": "summary failed"}),
             &json!({"code": 500, "message": "paid failed"}),
             &json!({"code": 0, "data": {}}),
             1_800_000_000_000,
         );
-        assert_eq!(resources, None);
+        assert!(normalized.is_none());
     }
 
     #[test]
