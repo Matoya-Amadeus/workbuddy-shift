@@ -51,7 +51,36 @@ pub(super) fn helper_migration_required() -> bool {
     let Some(path) = helper_path() else {
         return false;
     };
-    is_legacy_helper_path(&path, &rotate_dir(), cfg!(windows))
+    let directory = rotate_dir();
+    if is_legacy_helper_path(&path, &directory, cfg!(windows)) {
+        return true;
+    }
+    // 路径相同但内容不是当前 helper（例如上一代工具或旧版 workbuddy-shift
+    // 留在 `~/.codebuddy-rotate/helper.cjs` 的脚本）：它可能读错账号库，
+    // 必须按迁移处理，让用户看到升级入口，而不是每次切换都在校验阶段失败。
+    same_path(&path, &directory.join(HELPER_FILE), cfg!(windows)) && !helper_file_is_current(&path)
+}
+
+/// 统一 helper 源文本的行尾（CRLF / 裸 CR → LF）并去掉首尾空白。
+///
+/// Windows 上 `core.autocrlf=true` 检出的 `include_str!` 常量是 CRLF，而写盘的副本
+/// 也可能是 CRLF，双方必须按同一口径归一后再比较；只替换 `\r\n` 会残留裸 `\r`。
+fn normalize_helper_source(source: &str) -> String {
+    source
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .trim()
+        .to_string()
+}
+
+pub(super) fn helper_source_is_current(source: &str) -> bool {
+    normalize_helper_source(source) == normalize_helper_source(STANDARD_HELPER)
+}
+
+pub(super) fn helper_file_is_current(path: &Path) -> bool {
+    std::fs::read_to_string(path)
+        .map(|source| helper_source_is_current(&source))
+        .unwrap_or(false)
 }
 
 pub(super) fn is_legacy_helper_path(path: &Path, directory: &Path, windows: bool) -> bool {
@@ -65,7 +94,15 @@ pub(super) fn helper_is_current() -> bool {
     };
     path.is_file()
         && same_path(&path, &rotate_dir().join(HELPER_FILE), cfg!(windows))
-        && helper_supports_account_ids()
+        && helper_file_is_current(&path)
+}
+
+/// 当前版本 helper 的身份标记：按账号 ID 选择，并读取 workbuddy-shift 自己的账号库。
+///
+/// 只查 `activeAccountId` 不够：上一代工具的 helper 同样按 ID 选择，但读的是
+/// 它自己的旧账号库，会被误判为当前版本，导致切换校验拿错账号 token。
+pub(super) fn helper_source_supports_account_ids(source: &str) -> bool {
+    source.contains("activeAccountId") && source.contains("WB_SHIFT_ACCOUNTS_FILE")
 }
 
 pub(super) fn helper_supports_account_ids() -> bool {
@@ -76,7 +113,7 @@ pub(super) fn helper_supports_account_ids() -> bool {
     configured
         .into_iter()
         .chain(logic)
-        .any(|source| source.contains("activeAccountId"))
+        .any(|source| helper_source_supports_account_ids(&source))
 }
 
 pub(super) fn comparable_path(path: &Path, windows: bool) -> String {
