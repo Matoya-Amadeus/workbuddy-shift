@@ -69,7 +69,7 @@ export function classifyCheckResult(result: UpdateInfo): UpdateCheckOutcome {
  * 用户既点不动也看不出发生了什么。超过这个窗口就在 UI 侧解除占用并给一句可读提示
  * （不改后端状态机，也不取消请求：它跑完仍会经 `update-state` 推送真实阶段）。
  */
-export const CHECK_BUSY_TIMEOUT_MS = 20_000;
+export const CHECK_BUSY_TIMEOUT_MS = 26_000;
 
 /** 超时结论文案：说清「等了多久」和「下一步做什么」，不暴露内部细节。 */
 function timeoutOutcome(timeoutMs: number): UpdateCheckOutcome {

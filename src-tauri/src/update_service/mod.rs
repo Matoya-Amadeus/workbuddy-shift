@@ -60,13 +60,13 @@ pub const CHECK_INTERVAL: Duration = Duration::from_secs(30 * 60);
 
 const BUSY_MESSAGE: &str = "更新任务正在进行中，请稍候";
 
-/// 检查总预算：core 内部最坏 16s（三条清单并行 8s + 302 兜底 8s），再留 4s 余量。
-const CHECK_BUDGET: Duration = Duration::from_secs(20);
+/// 检查总预算：core 内部最坏 20s（三条清单并行 12s + 302 兜底 8s），再留 4s 余量。
+const CHECK_BUDGET: Duration = Duration::from_secs(24);
 
 /// 并发检查的去重窗口：后到的调用直接复用同一结果，不再发第二次网络请求。
 const CHECK_DEDUPE_SECS: i64 = 5;
 
-const CHECK_TIMEOUT_MESSAGE: &str = "检查更新超时（20 秒），请检查网络或更新代理后重试";
+const CHECK_TIMEOUT_MESSAGE: &str = "检查更新超时（24 秒），请检查网络或更新代理后重试";
 
 const NO_PACKAGE_MESSAGE: &str = "没有可安装的更新包，请先下载更新包";
 
@@ -86,7 +86,7 @@ static LAST_CHECK: Mutex<Option<(i64, Value)>> = Mutex::new(None);
 /// `check_update` 完全同形的结果（前端展示与 webui 侧契约不变）。
 ///
 /// - **single-flight**：并发调用排队，5 秒内复用同一结果，只发一次网络请求；
-/// - **总预算 20s**：超时返回明确文案，不再无限转圈；
+/// - **总预算 24s**：超时返回明确文案，不再无限转圈；
 /// - 不占用下载/安装互斥：后台检查进行中仍可点「下载」或「重启」。
 pub async fn check<R: Runtime>(app: &AppHandle<R>, proxy: Option<&str>, force: bool) -> Value {
     let _gate = CHECK_GATE.lock().await;
