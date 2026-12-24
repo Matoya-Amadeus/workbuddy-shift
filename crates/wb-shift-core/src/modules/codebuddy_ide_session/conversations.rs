@@ -239,6 +239,57 @@ pub(crate) fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 单条会话 id 在新版会话库中的状态（保守口径：只认行级正向证据）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionRowState {
+    /// 行存在、未删除/归档、属于该 uid。
+    Active,
+    /// 行存在但已删除/已归档，或归属已变成别的账号 → 正向失效证据。
+    Gone,
+    /// 库/表缺失、查询失败，或该 id 在新库查无此行 → 没有结论（交回旧索引 / 保留旧会话）。
+    Unknown,
+}
+
+/// [`session_row_state`] 的可测内核（显式会话库路径）。
+pub(super) fn session_row_state_in(path: &Path, uid: &str, session_id: &str) -> SessionRowState {
+    if !is_safe_uid(uid) || !is_safe_conversation_id(session_id) || !path.is_file() {
+        return SessionRowState::Unknown;
+    }
+    let Ok(conn) = open_read_only(path) else {
+        return SessionRowState::Unknown;
+    };
+    if !has_conversations_table(&conn) {
+        return SessionRowState::Unknown;
+    }
+    match conn.query_row(
+        "SELECT user_id, COALESCE(deleted_at, 0) != 0, COALESCE(archived_at, 0) != 0 \
+         FROM conversations WHERE id = ?1",
+        params![session_id],
+        |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, i64>(1)? != 0,
+                row.get::<_, i64>(2)? != 0,
+            ))
+        },
+    ) {
+        Ok((owner, deleted, archived)) => {
+            if deleted || archived {
+                SessionRowState::Gone
+            } else if owner.as_deref() == Some(uid) {
+                SessionRowState::Active
+            } else if owner.is_some() {
+                // 行在、未删除，但已归属别的账号（迁移/复制后原账号不再拥有）。
+                SessionRowState::Gone
+            } else {
+                SessionRowState::Unknown
+            }
+        }
+        Err(rusqlite::Error::QueryReturnedNoRows) => SessionRowState::Unknown,
+        Err(_) => SessionRowState::Unknown,
+    }
+}
+
 /// 列出某账号（`conversations.user_id`）在新版会话库里的会话。
 ///
 /// 返回的行与旧库列表同形（`id` / `workspaceHash` / `title` / `updatedAt` / `type` /
