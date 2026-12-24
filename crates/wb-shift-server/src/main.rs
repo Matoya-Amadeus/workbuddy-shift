@@ -24,8 +24,6 @@ mod api;
 mod cli;
 mod listen;
 
-use serde_json::json;
-
 use listen::{is_loopback, open_target, resolve_listen, LISTEN_ENV_VAR};
 use wb_shift_core::modules::{
     account, auth_file, checkin, config, process, refresh, rotate, travel, update,
@@ -221,14 +219,10 @@ fn subcommand_of(args: &[String]) -> Option<&str> {
 
 fn print_status(variant: WbVariant) {
     let auth = auth_file::read_auth_file(variant);
-    let current = auth.as_ref().map(|a| {
-        let acct = a.get("account").cloned().unwrap_or_else(|| json!({}));
-        json!({
-            "uid": account::display_value(&acct, "uid"),
-            "nickname": account::display_value(&acct, "nickname"),
-            "email": account::display_value(&acct, "email"),
-        })
-    });
+    // 信封昵称按 uid 回退账号库可读值：与桌面端/WebUI 的 `current` 走同一份 core 实现。
+    let current = auth
+        .as_ref()
+        .map(|a| account::current_account_summary(a, &account::load_accounts()));
     let running = process::is_workbuddy_running(variant);
     println!("workbuddy-shift v{}", update::APP_VERSION);
     println!("WorkBuddy 运行中: {}", if running { "是" } else { "否" });

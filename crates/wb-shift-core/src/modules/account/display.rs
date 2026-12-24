@@ -218,6 +218,45 @@ pub fn display_value(acc: &Value, key: &str) -> Value {
     }
 }
 
+/// 当前登录账号摘要：`/api/status` 与 `GET /api/status`（桌面端、WebUI、CLI）共用的
+/// `current` 字段 `{uid, nickname, email}`。
+///
+/// 官方认证文件里的 `nickname` / `email` 可能是 WorkBuddy 5.6 的 `$wbEncrypted` 加密信封，
+/// [`display_value`] 会把对象折成 `Null`，页头于是退回展示裸 UID。这里按 `uid` 精确匹配
+/// 账号库里的同一条记录，用库里可读的 `nickname` / `email` 回退；认证文件本身是明文标量时
+/// 原样保留，不拿账号库覆盖。三处宿主走同一份实现，避免只有桌面端修好、WebUI/CLI 还裸 UID。
+pub fn current_account_summary(auth: &Value, accounts: &[Value]) -> Value {
+    let account = auth.get("account").cloned().unwrap_or_else(|| json!({}));
+    let uid = display_value(&account, "uid");
+    json!({
+        "uid": uid,
+        "nickname": readable_field_or_fallback(&account, &uid, accounts, "nickname"),
+        "email": readable_field_or_fallback(&account, &uid, accounts, "email"),
+    })
+}
+
+/// 认证文件里的可读标量优先；被信封折成 `Null` 时按 `uid` 回退账号库同名字段。
+fn readable_field_or_fallback(
+    account: &Value,
+    uid: &Value,
+    accounts: &[Value],
+    key: &str,
+) -> Value {
+    let direct = display_value(account, key);
+    if !direct.is_null() {
+        return direct;
+    }
+    let Some(uid) = uid.as_str().map(str::trim).filter(|uid| !uid.is_empty()) else {
+        return Value::Null;
+    };
+    accounts
+        .iter()
+        .find(|candidate| get_str(candidate, "uid").as_deref() == Some(uid))
+        .map(|candidate| display_value(candidate, key))
+        .filter(|value| !value.is_null())
+        .unwrap_or(Value::Null)
+}
+
 /// 备注长度上限（字符数），与前端输入框 maxLength 保持一致。
 pub(super) const NOTE_MAX_CHARS: usize = 24;
 
