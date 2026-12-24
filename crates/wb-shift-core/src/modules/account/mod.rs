@@ -262,9 +262,10 @@ mod store;
 
 pub use credential_presence::has_any_credential;
 pub use display::{
-    account_display_name, account_meta, build_auth_headers, display_value, envelope_token_error,
-    get_str, mark_meta, touch_last_used, touch_last_used_in, update_account_display,
-    update_account_display_in, LAST_USED_CLIENTS, MARK_COLORS, MARK_TEXT_MAX_CHARS,
+    account_display_name, account_meta, build_auth_headers, current_account_summary, display_value,
+    envelope_token_error, get_str, mark_meta, touch_last_used, touch_last_used_in,
+    update_account_display, update_account_display_in, LAST_USED_CLIENTS, MARK_COLORS,
+    MARK_TEXT_MAX_CHARS,
 };
 pub use identity::{
     enterprise_id_of, is_enterprise_account, save_collected_account, secret_value,
@@ -293,4 +294,5 @@ mod tests {
     include!("tests/store.rs");
     include!("tests/display.rs");
     include!("tests/credential_presence.rs");
+    include!("tests/current_summary.rs");
 }

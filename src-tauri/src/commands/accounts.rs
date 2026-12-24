@@ -26,14 +26,10 @@ pub async fn get_status(variant: Option<String>) -> Result<AppStatus, String> {
 
 fn build_app_status(variant: WbVariant) -> AppStatus {
     let auth = auth_file::read_auth_file(variant);
-    let current = auth.as_ref().map(|a| {
-        let acct = a.get("account").cloned().unwrap_or_else(|| json!({}));
-        json!({
-            "uid": account::display_value(&acct, "uid"),
-            "nickname": account::display_value(&acct, "nickname"),
-            "email": account::display_value(&acct, "email"),
-        })
-    });
+    // 信封昵称按 uid 回退账号库可读值：与 WebUI/CLI 的 `current` 走同一份 core 实现。
+    let current = auth
+        .as_ref()
+        .map(|a| account::current_account_summary(a, &account::load_accounts()));
     AppStatus {
         running: process::is_workbuddy_running(variant),
         auth_file: variant.auth_file_path().to_string_lossy().to_string(),
