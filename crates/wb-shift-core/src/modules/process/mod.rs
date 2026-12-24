@@ -110,8 +110,38 @@ pub(crate) use self::windows::{
     snapshot_rows_for_images, unknown_ancestors_message, SelfTreeRisk,
 };
 
+/// 客户端会当作「数据根覆盖」的宿主环境变量。
+///
+/// 从 CodeBuddy CN IDE 的集成终端启动 Shift 时，这些变量会随父进程继承进来；
+/// Shift 再用 `open -n -a` 拉起客户端时，macOS LaunchServices 会把 `open` 的
+/// 环境原样交给被拉起的 app。WorkBuddy 5.13.2 读 `WORKBUDDY_CONFIG_DIR` 作为
+/// 数据根（默认见其 product.json：`~/.workbuddy` / `~/.workbuddy-ai`），于是客户端
+/// 改去读写另一个目录（本机实测 `~/.codebuddy/auth/workbuddy-desktop.info`），
+/// 而 Shift 的登录态路径固定按默认数据根算 —— 切号写进另一个文件，客户端看起来
+/// 「没切成功、还停留在老账号」。因此所有子进程一律剥掉这些覆盖变量。
+pub(crate) const DATA_ROOT_OVERRIDE_ENV_VARS: &[&str] = &[
+    "WORKBUDDY_CONFIG_DIR",
+    "WORKBUDDY_USER_DATA_DIR",
+    "WORKBUDDY_DATA_FOLDER_NAME",
+    "WORKBUDDY_INSTANCE_NUMBER",
+    "WORKBUDDY_DATA_DIR",
+    "WORKBUDDY_FALLBACK_HOME",
+    "WORKBUDDY_STALE_FALLBACK_CONFIG_DIR",
+    "WORKBUDDY_ORIGINAL_USERPROFILE",
+    "CODEBUDDY_CONFIG_DIR",
+];
+
+/// 给子进程命令剥掉宿主继承来的数据根覆盖变量（见 [`DATA_ROOT_OVERRIDE_ENV_VARS`]）。
+pub(crate) fn scrub_data_root_overrides(cmd: &mut Command) {
+    for key in DATA_ROOT_OVERRIDE_ENV_VARS {
+        cmd.env_remove(key);
+    }
+}
+
 /// 创建子进程命令。Windows 上加 CREATE_NO_WINDOW，避免每次执行 tasklist/powershell
 /// 等控制台命令时闪出 cmd 黑窗口（GUI 应用卡顿/跳动的主因）。
+///
+/// 同时剥掉宿主继承来的数据根覆盖变量：`open` 会把它传给被拉起的客户端。
 pub(crate) fn cmd_builder(program: impl AsRef<std::ffi::OsStr>) -> Command {
     // 只有 Windows cfg 分支会调用 creation_flags，非 Windows 下这个 mut 没有使用者。
     #[allow(unused_mut)]
@@ -121,6 +151,7 @@ pub(crate) fn cmd_builder(program: impl AsRef<std::ffi::OsStr>) -> Command {
         use std::os::windows::process::CommandExt;
         c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     }
+    scrub_data_root_overrides(&mut c);
     c
 }
 
@@ -656,6 +687,150 @@ mod tests {
         assert_eq!(
             window_titles_clause(&["a".to_string(), "b".to_string()]),
             Some("窗口: 「a」、「b」".to_string())
+        );
+    }
+
+    /// 从 IDE 集成终端启动的宿主进程会带着客户端的「数据根覆盖」环境变量
+    /// （如 `WORKBUDDY_CONFIG_DIR=~/.codebuddy`）；Shift 用 `open` 拉起客户端时，
+    /// macOS 会把调用方环境传给被拉起的 app，客户端随之改读另一个数据根
+    /// （默认 `~/.workbuddy`），而 Shift 仍按默认数据根写登录态 —— 切号写进
+    /// 另一个文件，客户端看起来「没切成功、还停留在老账号」。
+    /// 这里锁定剥离清单与行为：覆盖变量必须被剥掉，普通变量原样保留。
+    #[cfg(unix)]
+    #[test]
+    fn scrub_data_root_overrides_removes_leaked_vars_and_keeps_others() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "printf '%s|%s|%s|%s|%s|%s|%s' \
+             \"${WORKBUDDY_CONFIG_DIR-unset}\" \
+             \"${WORKBUDDY_USER_DATA_DIR-unset}\" \
+             \"${WORKBUDDY_DATA_FOLDER_NAME-unset}\" \
+             \"${WORKBUDDY_INSTANCE_NUMBER-unset}\" \
+             \"${WORKBUDDY_DATA_DIR-unset}\" \
+             \"${CODEBUDDY_CONFIG_DIR-unset}\" \
+             \"${KEEP_ME-unset}\"",
+        ]);
+        cmd.env("WORKBUDDY_CONFIG_DIR", "/tmp/leaked-codebuddy");
+        cmd.env("WORKBUDDY_USER_DATA_DIR", "/tmp/leaked-app");
+        cmd.env("WORKBUDDY_DATA_FOLDER_NAME", ".codebuddy");
+        cmd.env("WORKBUDDY_INSTANCE_NUMBER", "2");
+        cmd.env("WORKBUDDY_DATA_DIR", "/tmp/leaked-data");
+        cmd.env("CODEBUDDY_CONFIG_DIR", "/tmp/leaked-codebuddy");
+        cmd.env("KEEP_ME", "kept");
+
+        scrub_data_root_overrides(&mut cmd);
+
+        let out = cmd.output().expect("spawn /bin/sh");
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "unset|unset|unset|unset|unset|unset|kept"
+        );
+    }
+
+    /// `cmd_builder` 本身必须剥掉从父进程「继承」来的数据根覆盖变量，而不只是剥掉
+    /// 显式 `.env(...)` 注入的：用测试二进制重入本用例，在子进程环境里注入污染值，
+    /// 再验证它经 `cmd_builder` 拉起的子进程看不到这些变量。
+    #[cfg(unix)]
+    #[test]
+    fn cmd_builder_strips_inherited_data_root_overrides_from_child_env() {
+        const SELF: &str = "modules::process::tests::cmd_builder_strips_inherited_data_root_overrides_from_child_env";
+        if std::env::var_os("WB_SHIFT_SCRUB_PROBE").is_some() {
+            let out = cmd_builder("/bin/sh")
+                .args([
+                    "-c",
+                    "printf '%s|%s|%s' \
+                     \"${WORKBUDDY_CONFIG_DIR-unset}\" \
+                     \"${WORKBUDDY_INSTANCE_NUMBER-unset}\" \
+                     \"${CODEBUDDY_CONFIG_DIR-unset}\"",
+                ])
+                .output()
+                .expect("spawn /bin/sh");
+            assert!(
+                out.status.success(),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                "unset|unset|unset",
+                "cmd_builder 必须剥掉继承来的数据根覆盖变量"
+            );
+            return;
+        }
+        let out = Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", SELF, "--nocapture"])
+            .env("WB_SHIFT_SCRUB_PROBE", "1")
+            .env("WORKBUDDY_CONFIG_DIR", "/tmp/leaked-codebuddy")
+            .env("WORKBUDDY_INSTANCE_NUMBER", "2")
+            .env("CODEBUDDY_CONFIG_DIR", "/tmp/leaked-codebuddy")
+            .output()
+            .expect("re-enter test binary");
+        assert!(
+            out.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Windows 路径：`launch_workbuddy` 在 Windows 上直接 `cmd_builder(exe).spawn()`，
+    /// 继承来的数据根覆盖变量必须同样被剥掉。用 `cmd.exe /c set` 列出真实子进程环境断言。
+    #[cfg(windows)]
+    #[test]
+    fn cmd_builder_strips_inherited_data_root_overrides_on_windows() {
+        const SELF: &str =
+            "modules::process::tests::cmd_builder_strips_inherited_data_root_overrides_on_windows";
+        if std::env::var_os("WB_SHIFT_SCRUB_PROBE").is_some() {
+            let out = cmd_builder("cmd.exe")
+                .args(["/c", "set"])
+                .output()
+                .expect("spawn cmd.exe");
+            assert!(
+                out.status.success(),
+                "stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut kept_me = None;
+            for line in stdout.lines() {
+                let Some((key, value)) = line.split_once('=') else {
+                    continue;
+                };
+                let key_upper = key.to_ascii_uppercase();
+                for override_key in DATA_ROOT_OVERRIDE_ENV_VARS {
+                    assert_ne!(
+                        key_upper,
+                        override_key.to_ascii_uppercase(),
+                        "cmd_builder 必须剥掉继承来的数据根覆盖变量 {override_key}（子进程环境里仍存在）"
+                    );
+                }
+                if key_upper == "KEEP_ME" {
+                    kept_me = Some(value.to_string());
+                }
+            }
+            assert_eq!(kept_me.as_deref(), Some("kept"), "普通变量应原样保留");
+            return;
+        }
+        let out = Command::new(std::env::current_exe().expect("current_exe"))
+            .args(["--exact", SELF, "--nocapture"])
+            .env("WB_SHIFT_SCRUB_PROBE", "1")
+            .env("WORKBUDDY_CONFIG_DIR", r"C:\leaked-codebuddy")
+            .env("WORKBUDDY_INSTANCE_NUMBER", "2")
+            .env("CODEBUDDY_CONFIG_DIR", r"C:\leaked-codebuddy")
+            .env("KEEP_ME", "kept")
+            .output()
+            .expect("re-enter test binary");
+        assert!(
+            out.status.success(),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
     }
 }

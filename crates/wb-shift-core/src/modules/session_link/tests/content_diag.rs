@@ -34,7 +34,8 @@ fn diagnostic_excerpt_escapes_control_characters() {
     let own = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     let bad = "\u{0}\u{0}\t秘密";
     let text = format!("{}{bad}\n", sample_body(own));
-    let path = dir.path().join("nul.jsonl");
+    // 夹具文件名不能叫 `nul.jsonl`：Windows 上 `nul` 是保留设备名，写不出普通文件。
+    let path = dir.path().join("control-chars.jsonl");
     std::fs::write(&path, &text).unwrap();
 
     let (_, diagnostic) = read_content_snapshot_diag(&path, own, ReadPolicy::Strict);
