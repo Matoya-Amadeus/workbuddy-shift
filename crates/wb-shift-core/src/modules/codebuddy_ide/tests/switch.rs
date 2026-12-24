@@ -18,6 +18,49 @@
     }
 
     #[test]
+    fn session_json_uses_real_refresh_expiry_and_refreshed_at() {
+        let acc = json!({
+            "uid": "u-42",
+            "access_token": "tok-abc",
+            "refresh_token": "rt-1",
+            "domain": "www.codebuddy.cn",
+            "expiresAt": 1800244992988_i64,
+            "refreshedAt": 1790000000000_i64,
+            "refreshExpiresAt": 1800417791988_i64,
+            "auth_raw": {
+                "expiresIn": 2419200_i64,
+                "refreshExpiresIn": 2591999_i64,
+                "sessionState": "sess-state-1",
+                "scope": "acr offline_access profile",
+                "tokenType": "Bearer",
+                "domain": "www.codebuddy.cn",
+            }
+        });
+        let v: Value = serde_json::from_str(&build_session_json(&acc)).unwrap();
+        assert_eq!(v["auth"]["refreshExpiresAt"], json!(1800417791988_i64));
+        assert_eq!(v["auth"]["refreshExpiresIn"], json!(2591999_i64));
+        assert_eq!(v["auth"]["expiresIn"], json!(2419200_i64));
+        assert_ne!(v["auth"]["refreshExpiresAt"], json!(0));
+        assert_eq!(v["auth"]["lastRefreshTime"], json!(1790000000000_i64));
+        assert_eq!(v["auth"]["sessionState"], json!("sess-state-1"));
+        assert_eq!(v["auth"]["scope"], json!("acr offline_access profile"));
+
+        // 缺 refreshedAt 退回当前时间；缺 sessionState / scope 时不写键（不伪造空串/null）
+        let mut acc = acc;
+        acc.as_object_mut().unwrap().remove("refreshedAt");
+        acc["auth_raw"] = json!({"expiresIn": 2419200_i64, "refreshExpiresIn": 2591999_i64});
+        let before = crate::modules::config::now_ms();
+        let v: Value = serde_json::from_str(&build_session_json(&acc)).unwrap();
+        let last = v["auth"]["lastRefreshTime"].as_i64().unwrap_or(0);
+        assert!(
+            last >= before && last <= crate::modules::config::now_ms(),
+            "缺省 lastRefreshTime 应取当前时间，实际 {last}"
+        );
+        assert!(v["auth"].get("sessionState").is_none());
+        assert!(v["auth"].get("scope").is_none());
+    }
+
+    #[test]
     fn parse_token_from_uid_plus_form() {
         let (uid, token) = parse_token_from_secret("uid-1+ACCESS").unwrap();
         assert_eq!(uid.as_deref(), Some("uid-1"));

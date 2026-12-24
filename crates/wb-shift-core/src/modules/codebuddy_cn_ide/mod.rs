@@ -435,4 +435,5 @@ mod tests {
     #[allow(unused_imports)]
     use super::switch::*;
     include!("tests/switch.rs");
+    include!("tests/session_link_shape.rs");
 }
