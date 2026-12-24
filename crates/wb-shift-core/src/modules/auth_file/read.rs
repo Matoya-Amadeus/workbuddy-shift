@@ -154,6 +154,16 @@ pub fn build_auth_obj(acc: &Value) -> Value {
         .to_string();
     let expires_at = acc.get("expiresAt").and_then(|v| v.as_i64());
     let now = now_ms();
+    let last_refresh_time = export_last_refresh_time(acc, now);
+    // 官方客户端的 expiresIn / refreshExpiresIn 是**相对 lastRefreshTime 的时长**，
+    // 不是相对当前时刻的剩余秒数（官方文件里 lastRefreshTime + expiresIn*1000 ≈ expiresAt，
+    // refreshExpiresIn 同理）。此前用 `(expiresAt - now)/1000` 而 lastRefreshTime 却是旧的
+    // refreshedAt，会让客户端按 old lastRefreshTime + remaining 算出提前过期。
+    let duration_anchor = if last_refresh_time > 0 {
+        last_refresh_time
+    } else {
+        now
+    };
 
     // token 可能是明文字符串或 WorkBuddy 5.6 加密信封：信封必须原样写回，
     // 由 WorkBuddy 读取时自行解密（同一 keyblob）。降级为空串会静默毁掉登录态。
@@ -171,10 +181,7 @@ pub fn build_auth_obj(acc: &Value) -> Value {
         get_str(acc, "domain").unwrap_or_default().into(),
     );
     // 写真实刷新时刻（未知写 0），不能写导出时刻：见 export_last_refresh_time。
-    obj.insert(
-        "lastRefreshTime".to_string(),
-        json!(export_last_refresh_time(acc, now)),
-    );
+    obj.insert("lastRefreshTime".to_string(), json!(last_refresh_time));
     setdefault(
         &mut obj,
         "scope",
@@ -185,18 +192,27 @@ pub fn build_auth_obj(acc: &Value) -> Value {
         obj.insert("expiresAt".to_string(), json!(expires_at));
         obj.insert(
             "expiresIn".to_string(),
-            json!(((expires_at - now) / 1000).max(0)),
+            json!(((expires_at - duration_anchor) / 1000).max(0)),
         );
-        let refresh_exp = raw
-            .and_then(|r| r.get("refreshExpiresAt"))
-            .and_then(|v| v.as_i64())
+        // refreshExpiresAt 来源顺序：auth_raw 内层（已 extend 进 obj）→ auth_raw 顶层 →
+        // 账号记录顶层 refreshExpiresAt → 最后才回退成 access 的 expiresAt（旧实现漏了账号记录
+        // 顶层，OAuth 账号的 auth_raw 只有平铺的 auth 字段、没有 refreshExpiresAt，导致把
+        // refresh 到期写成 access 到期）。
+        let refresh_exp = obj
+            .get("refreshExpiresAt")
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                raw.and_then(|r| r.get("refreshExpiresAt"))
+                    .and_then(Value::as_i64)
+            })
+            .or_else(|| acc.get("refreshExpiresAt").and_then(Value::as_i64))
             .unwrap_or(expires_at);
         if !obj.contains_key("refreshExpiresAt") {
             obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
         }
         obj.insert(
             "refreshExpiresIn".to_string(),
-            json!(((refresh_exp - now) / 1000).max(0)),
+            json!(((refresh_exp - duration_anchor) / 1000).max(0)),
         );
     } else {
         setdefault(&mut obj, "expiresIn", json!(0));

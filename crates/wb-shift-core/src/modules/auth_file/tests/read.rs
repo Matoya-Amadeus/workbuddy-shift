@@ -404,3 +404,37 @@
         assert_eq!(written["auth"]["refreshToken"], envelope);
         assert_eq!(written["auth"]["lastRefreshTime"], json!(recorded));
     }
+
+    /// 桌面端 OAuth 账号：auth_raw 只有平铺 auth 字段（无 refreshExpiresAt），账号记录顶层有
+    /// refreshExpiresAt；build_auth_obj 必须用它而不是回退成 access 的 expiresAt，且
+    /// expiresIn/refreshExpiresIn 按官方口径相对 lastRefreshTime 计算。
+    #[test]
+    fn oauth_account_uses_account_refresh_expiry_and_duration_relative_to_last_refresh() {
+        let refreshed = 1_798_117_978_307_i64;
+        let expires_at = refreshed + 2_419_200_000_i64;
+        let refresh_expires_at = refreshed + 2_591_999_000_i64;
+        let acc = json!({
+            "uid": "u-oauth",
+            "access_token": "test-access-token",
+            "refresh_token": "test-refresh-token",
+            "expiresAt": expires_at,
+            "refreshExpiresAt": refresh_expires_at,
+            "refreshedAt": refreshed,
+            "auth_raw": {
+                "accessToken": "test-access-token",
+                "refreshToken": "test-refresh-token",
+                "expiresIn": 2_419_200_i64,
+                "refreshExpiresIn": 2_591_999_i64,
+                "sessionState": "sess-1",
+                "scope": "acr offline_access profile",
+                "tokenType": "Bearer",
+                "domain": "www.codebuddy.cn"
+            }
+        });
+        let auth = build_auth_obj(&acc);
+        assert_eq!(auth["refreshExpiresAt"], json!(refresh_expires_at));
+        assert_eq!(auth["expiresIn"], json!(2_419_200_i64));
+        assert_eq!(auth["refreshExpiresIn"], json!(2_591_999_i64));
+        assert_eq!(auth["lastRefreshTime"], json!(refreshed));
+        assert_eq!(auth["sessionState"], json!("sess-1"));
+    }
