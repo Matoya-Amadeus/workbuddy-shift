@@ -113,6 +113,49 @@ describe("续期所有权：账号卡徽标与恢复动作", () => {
   });
 
   /**
+   * CodeBuddy IDE 持有的账号：安全交接（`claim_shift_handoff`）只认 WorkBuddy 桌面端认证
+   * 文件，对 IDE 账号点了必然失败（实测截图「安全交接未完成」）。所以 holder=codebuddy_ide
+   * 时不能再给「尝试安全交接」按钮；旧数据 / 桌面端（缺省或 workbuddy）保持原动作。
+   */
+  it("CodeBuddy IDE 持有（holder=codebuddy_ide）→ 不给必然失败的尝试安全交接", () => {
+    const badge = cardRenewalBadge(
+      "primary",
+      entry("a", "official_client", false, {
+        holder: "codebuddy_ide",
+        recovery:
+          "该账号由 CodeBuddy IDE 持有，且本机没有可用的登录态快照：请在 WorkBuddy Shift 中重新登录（OAuth）一次后再切换。",
+      }),
+    );
+    expect(badge?.action).toBeNull();
+    expect(badge?.actionLabel).toBeNull();
+    expect(badge?.label).toBe("官方客户端持有");
+    expect(badge?.recovery).toContain("CodeBuddy IDE");
+  });
+
+  it("CodeBuddy IDE 持有且有可用快照 → 可切回，无动作按钮", () => {
+    const badge = cardRenewalBadge(
+      "primary",
+      entry("a", "official_client", false, {
+        holder: "codebuddy_ide",
+        handoffAvailable: true,
+      }),
+    );
+    expect(badge?.label).toBe("官方客户端持有（可切回）");
+    expect(badge?.action).toBeNull();
+    expect(badge?.actionLabel).toBeNull();
+  });
+
+  it("旧数据缺 holder 或 holder=workbuddy → 仍提供尝试安全交接", () => {
+    const legacy = cardRenewalBadge("primary", entry("a", "official_client", false));
+    expect(legacy?.action).toBe("claim");
+    const workbuddy = cardRenewalBadge(
+      "primary",
+      entry("a", "official_client", false, { holder: "workbuddy" }),
+    );
+    expect(workbuddy?.action).toBe("claim");
+  });
+
+  /**
    * ISS-10（issue #100）：`unknown` / `handoff_pending` 从「一律给交接」改为「只有本机
    * live 就是它、且明文可验证时才给交接」。原因是交接实现只能 adopt 客户端当前登着的
    * 那个账号：迁移期 N 个账号里最多 1 个满足，其余点一次失败一次。
@@ -496,5 +539,47 @@ describe("handoffClaimable（issue #113）", () => {
     const notLive = cardRenewalBadge("primary", entry("a", "handoff_pending", false), "plain");
     expect(notLive?.action).toBe("relogin");
     expect(notLive?.recovery).toContain("只能交接");
+  });
+});
+
+describe("续期所有权：顶部状态条按当前档位计数", () => {
+  it("只统计当前档位条目：别的档位由官方客户端持有不算到当前页头", () => {
+    const model = renewalBannerModel(
+      snapshot([
+        entry("cn-1", "official_client", false, { variant: "cn" }),
+        entry("cn-2", "shift", true, { variant: "cn" }),
+        entry("cn-3", "shift", true, { variant: "cn" }),
+        entry("ai-1", "official_client", false, { variant: "ai" }),
+        entry("ai-2", "official_client", false, { variant: "ai" }),
+      ]),
+      0,
+      "cn",
+    );
+    expect(model?.tone).toBe("muted");
+    expect(model?.title).toContain("1 个账号由官方客户端持有");
+    expect(model?.items.find((item) => item.label === "官方客户端持有")?.count).toBe(1);
+  });
+
+  it("当前档位全部由本机续期：标题按当前档位账号数计数", () => {
+    const model = renewalBannerModel(
+      snapshot([
+        entry("cn-1", "shift", true, { variant: "cn" }),
+        entry("cn-2", "shift", true, { variant: "cn" }),
+        entry("ai-1", "shift", true, { variant: "ai" }),
+      ]),
+      0,
+      "cn",
+    );
+    expect(model?.tone).toBe("success");
+    expect(model?.title).toContain("2 个账号");
+  });
+
+  it("旧后端条目没有 variant 时维持全档位计数（兼容）", () => {
+    const model = renewalBannerModel(
+      snapshot([entry("a", "official_client", false), entry("b", "official_client", false)]),
+      0,
+      "cn",
+    );
+    expect(model?.title).toContain("2 个账号由官方客户端持有");
   });
 });

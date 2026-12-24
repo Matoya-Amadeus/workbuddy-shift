@@ -123,6 +123,7 @@ export function AccountDialogs({
           if (!open) page.setSwitchAccount(null);
         }}
         account={page.switchAccount}
+        renewal={renewal}
         onDone={() => {
           void page.fetchAll();
           void page.refreshCodebuddyCliStatus();
@@ -183,6 +184,7 @@ export function AccountDialogs({
         account={page.codebuddyIdeSwitchAccount}
         variant={page.variant}
         ideStatus={page.codebuddyCnIde}
+        renewal={renewal}
         onDone={() => {
           // 切号成功会写入「最近切换」时间戳（issue #184），必须重拉账号库徽标才会变。
           void page.fetchAll();

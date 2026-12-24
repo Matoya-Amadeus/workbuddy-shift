@@ -16,14 +16,10 @@ use wb_shift_core::modules::*;
 pub(crate) async fn api_status(RawQuery(query): RawQuery) -> Response {
     let variant = query_variant(query.as_deref());
     let auth = auth_file::read_auth_file(variant);
-    let current = auth.as_ref().map(|a| {
-        let acct = a.get("account").cloned().unwrap_or_else(|| json!({}));
-        json!({
-            "uid": account::display_value(&acct, "uid"),
-            "nickname": account::display_value(&acct, "nickname"),
-            "email": account::display_value(&acct, "email"),
-        })
-    });
+    // 信封昵称按 uid 回退账号库可读值：与桌面端/CLI 的 `current` 走同一份 core 实现。
+    let current = auth
+        .as_ref()
+        .map(|a| account::current_account_summary(a, &account::load_accounts()));
     // issue #73 / T14：状态接口**不再触发探测**。`appPath` 只读缓存（手动指定 → 上次成功
     // 路径），`installed` 用一次 `stat` 回答「这台机器上装没装」，两者都是毫秒级。
     // 完整探测链（起 PowerShell 查注册表 / 扫盘）只留给显式动作：打开客户端、切换账号、

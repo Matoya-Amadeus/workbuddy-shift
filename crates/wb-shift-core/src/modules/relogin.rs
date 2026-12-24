@@ -29,10 +29,12 @@
 //! 会把切号与令牌刷新一起挡在门外——那正是文件头里「切号侧只覆盖几毫秒」的取舍。这里只
 //! 需要「手上的目标记录没有被别的写入换掉」，所以重读放进锁内、校验用锁内读到的那一份。
 //!
-//! # 不碰官方客户端
+//! # 与官方客户端的关系
 //!
-//! 原位重登只改本工具自己的账号库：不调用 `process::close_*`、不重启客户端、不写官方认证
-//! 文件。用户下次切到这个账号时，既有切号路径才会把凭据写进认证文件。
+//! 原位重登先把新代凭据写回本工具自己的账号库（不关闭客户端、只改账号库）。写回成功后
+//! 若档位对应的 CodeBuddy IDE 此刻正登录着**同一个账号**，再走 `ide_sync` 把新代同步
+//! 写进 IDE 并把所有者改记 `official_client`（`holder=codebuddy_ide`）：IDE 运行中会先
+//! 关停、写完再拉起；不是同一账号则完全不动 IDE（owner 保持 `shift`）。
 
 use serde_json::{json, Value};
 use std::path::Path;
@@ -43,6 +45,9 @@ use crate::modules::account::{
 use crate::modules::auth_file;
 use crate::modules::config::{accounts_file, now_ms};
 use crate::modules::refresh;
+
+mod ide_sync;
+pub(crate) use ide_sync::sync_relogin_credentials_to_ide;
 
 /// 整代替换的凭据 / 官方资料字段：**取新登录结果里的值**（缺失则从记录里删掉）。
 ///
@@ -112,6 +117,11 @@ const REFRESHED_AT_FIELD: &str = "refreshedAt";
 /// - 目标账号不存在（已被删除）；
 /// - 登录的账号与原账号不同 / 档位不同 / 任一侧缺 uid。
 pub fn apply_relogin(target_account_id: &str, collected: &Value) -> Result<Value, String> {
+    // 覆盖前记录账号库旧 token 指纹：重登后只清「与该指纹同一 family」的旧客户端快照，
+    // 不误删另一客户端自己的独立授权快照（Phase 1 分槽）。
+    let previous_fingerprint = crate::modules::account::find_account(target_account_id)
+        .map(|account| crate::modules::credential_owner::credential_fingerprint_of(&account))
+        .unwrap_or_default();
     // 凭据写入互斥：覆盖「重读 → 校验 → 写回」这三步。抢不到立即失败（不等待、不重试），
     // 且此时一个字节都没写——与 `auth_file/sync.rs` 文件头的产品决策一致。
     let lock = auth_file::try_acquire_credential_write_lock()?;
@@ -125,11 +135,17 @@ pub fn apply_relogin(target_account_id: &str, collected: &Value) -> Result<Value
     // 扫码重登 = **新的授权 family**：这是唯一允许清除「已确认吊销」粘性状态的路径。
     // 所有权状态写不进去时绝不能假装成功：下一次 gate 会按 owner_state_unavailable /
     // unknown fail closed，但错误必须让用户看见（凭据已经写回，可重试本操作或先修目录权限）。
-    if let Err(error) = crate::modules::credential_owner::note_oauth_relogin(&saved) {
+    if let Err(error) = crate::modules::credential_owner::note_oauth_relogin_replacing(
+        &saved,
+        Some(previous_fingerprint.as_str()),
+    ) {
         return Err(format!(
             "重新登录已写入最新凭据，但续期所有权状态写入失败（后续续期会被闸门暂停）：{error}"
         ));
     }
+    // 该账号正是 CodeBuddy IDE 当前登录账号时，把新代同步写回 IDE 并记 owner=official_client。
+    // 失败只在内部记日志，不把已经成功落库的重登判失败。
+    let _ = ide_sync::sync_relogin_credentials_to_ide(&saved);
     Ok(account_meta(&saved))
 }
 

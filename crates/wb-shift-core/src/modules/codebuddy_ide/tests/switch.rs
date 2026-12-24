@@ -18,6 +18,27 @@
     }
 
     #[test]
+    fn session_json_uses_real_refresh_expiry_not_zero() {
+        let acc = json!({
+            "uid": "u-42",
+            "access_token": "tok-abc",
+            "refresh_token": "rt-1",
+            "domain": "www.codebuddy.cn",
+            "expiresAt": 1800244992988_i64,
+            "refreshExpiresAt": 1800417791988_i64,
+            "auth_raw": {
+                "expiresIn": 2419200_i64,
+                "refreshExpiresIn": 2591999_i64,
+            }
+        });
+        let v: Value = serde_json::from_str(&build_session_json(&acc)).unwrap();
+        assert_eq!(v["auth"]["refreshExpiresAt"], json!(1800417791988_i64));
+        assert_eq!(v["auth"]["refreshExpiresIn"], json!(2591999_i64));
+        assert_eq!(v["auth"]["expiresIn"], json!(2419200_i64));
+        assert_ne!(v["auth"]["refreshExpiresAt"], json!(0));
+    }
+
+    #[test]
     fn parse_token_from_uid_plus_form() {
         let (uid, token) = parse_token_from_secret("uid-1+ACCESS").unwrap();
         assert_eq!(uid.as_deref(), Some("uid-1"));
@@ -46,11 +67,20 @@
     fn ide_image_name_is_codebuddy_not_cn() {
         assert!(is_codebuddy_ide_image_name("CodeBuddy.exe"));
         assert!(is_codebuddy_ide_image_name("CodeBuddy"));
+        // 2026-12-23 新版 CodeBuddy 国际版（WorkBuddy Code）沿用国际版通道。
+        assert!(is_codebuddy_ide_image_name("WorkBuddy Code.exe"));
+        assert!(is_codebuddy_ide_image_name("WorkBuddy Code"));
         assert!(!is_codebuddy_ide_image_name("CodeBuddy CN.exe"));
+        assert!(!is_codebuddy_ide_image_name("CodeBuddy CN"));
         assert!(!is_codebuddy_ide_image_name("WorkBuddy.exe"));
+        assert!(!is_codebuddy_ide_image_name("WorkBuddyAI-app.exe"));
+        assert!(!is_codebuddy_ide_image_name("WorkBuddy"));
         assert!(!is_codebuddy_ide_image_name("workbuddy-shift.exe"));
         assert!(is_codebuddy_ide_windows_exe(
             r"C:\Users\Zhou\AppData\Local\Programs\CodeBuddy\CodeBuddy.exe"
+        ));
+        assert!(is_codebuddy_ide_windows_exe(
+            r"C:\Users\Zhou\AppData\Local\Programs\WorkBuddy Code\WorkBuddy Code.exe"
         ));
         assert!(!is_codebuddy_ide_windows_exe(
             r"C:\Users\Zhou\AppData\Local\Programs\CodeBuddy CN\CodeBuddy.exe"
@@ -70,13 +100,15 @@
 1005|workbuddy-shift|
 1006|CodeBuddy|C:\\Users\\Zhou\\AppData\\Local\\Programs\\CodeBuddy\\CodeBuddy.exe
 1007|CodeBuddy|C:\\Users\\Zhou\\AppData\\Local\\Programs\\CodeBuddy CN\\CodeBuddy.exe
+1008|WorkBuddy Code|C:\\Users\\Zhou\\AppData\\Local\\Programs\\WorkBuddy Code\\WorkBuddy Code.exe
+1009|WorkBuddy Code|C:\\Users\\Zhou\\AppData\\Local\\Programs\\WorkBuddy Code\\WorkBuddy Code.exe
 ";
         let kept: Vec<u32> = process::parse_windows_process_rows(stdout)
             .into_iter()
             .filter(keep_windows_ide_row)
             .map(|row| row.pid)
             .collect();
-        assert_eq!(kept, vec![1003, 1006]);
+        assert_eq!(kept, vec![1003, 1006, 1008, 1009]);
     }
 
     #[test]
@@ -101,6 +133,9 @@
         assert!(s
             .iter()
             .any(|p| p.contains("Program Files") && p.contains("CodeBuddy.exe")));
+        assert!(s
+            .iter()
+            .any(|p| p.contains("WorkBuddy Code") && p.contains("WorkBuddy Code.exe")));
         assert!(!s.iter().any(|p| path_contains_codebuddy_cn_dir(p)));
     }
 

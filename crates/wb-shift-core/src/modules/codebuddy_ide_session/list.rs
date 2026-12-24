@@ -1,4 +1,4 @@
-//! 会话列举：按 flavor/uid 枚举 IDE 会话（旧目录树 ∪ 新版会话库）。
+//! 会话列举：按 flavor/uid 枚举 IDE 会话（新版会话库优先，旧目录树仅兜底）。
 
 use super::conversations;
 use super::paths::*;
@@ -7,49 +7,54 @@ use super::*;
 /// 列出某账号可复制的 IDE 会话（按工作区 hash 分桶）。
 ///
 /// 新版 IDE（2026-11-27 起）把会话写进 `~/.codebuddy/codebuddy.db` 的 `conversations`
-/// （按 `user_id` 归属），旧 `<数据根>/<uid>/CodeBuddyIDE/<uid>/history/` 不再更新。两处都要读：
-/// 只读旧树的话，升级后新建的会话在「复制会话 / 关联会话」里完全不可见（用户看到空列表）。
+/// （按 `user_id` 归属，删除/归档是 `deleted_at` / `archived_at` 软删），旧
+/// `<数据根>/<uid>/CodeBuddyIDE/<uid>/history/` 不再更新。
 ///
-/// 合并放在这个函数里而不是各调用方：`list_account_sessions`（新增关联会话弹窗按账号列）与
+/// **新版库对某账号已有任意记录时（哪怕只剩已删/归档行），以新版库为唯一真源，不再合并
+/// 旧目录树**：旧树没有删除/归档状态且新版 IDE 不再维护，合并会把 IDE 里已删除、已归档或
+/// 升级后根本不存在的旧会话重新列出来。只有新版库不可用或该账号在新版库里完全没有记录时，
+/// 才回退旧树，兼容尚未升级新版 IDE 的机器。
+///
+/// 策略放在这个函数里而不是各调用方：`list_account_sessions`（新增关联会话弹窗按账号列）与
 /// `list_current_ide_sessions`（当前登录账号）都走这里，任一处漏掉就会出现「列表能看到、
 /// 弹窗里是空的」这种半修状态。
 ///
 /// 未找到数据根时 `dataRoot` 为 `null`，调用方据此区分「未找到数据目录」与「该账号无会话」。
 pub fn list_codebuddy_ide_sessions(uid: &str) -> Value {
-    let mut value = match ide_data_root() {
+    let legacy = match ide_data_root() {
         Some(root) => vscode_session::list_sessions_in_store(CODEBUDDY_IDE_STORE, &root, uid),
         None => empty_session_list(Some(uid), None),
     };
-    merge_db_sessions(&mut value, uid);
-    value
+    let db_has_account = conversations::account_has_rows(uid);
+    let db_sessions = if db_has_account {
+        conversations::list_sessions(uid)
+    } else {
+        Vec::new()
+    };
+    merge_db_sessions(legacy, db_has_account, db_sessions)
 }
 
-/// 把新版会话库的行并入旧库列表载荷。
+/// 按「新版库优先」决定最终列表载荷。
 ///
-/// 行形状与旧库一致（外加 `"store": "db"`），前端原样回传给复制请求即可分流；按 `id` 去重，
-/// 避免同一会话在两处都出现时列两遍；合并后按 `updatedAt` 重排，否则新库条目总在末尾。
-fn merge_db_sessions(value: &mut Value, uid: &str) {
-    let extra = conversations::list_sessions(uid);
-    if extra.is_empty() {
-        return;
+/// - 新版库对该账号有任意行：`sessions` 只保留新版库返回的未删除/未归档行（`db_sessions` 为空
+///   时结果就是空列表，旧树幽灵不会回流）；`sourceUid` / `dataRoot` 沿用旧载荷形状。
+/// - 新版库不可用或该账号零行：原样返回旧目录树载荷。
+pub(super) fn merge_db_sessions(
+    legacy: Value,
+    db_has_account: bool,
+    mut db_sessions: Vec<Value>,
+) -> Value {
+    if !db_has_account {
+        return legacy;
     }
-    let Some(sessions) = value.get_mut("sessions").and_then(Value::as_array_mut) else {
-        return;
-    };
-    let existing: std::collections::HashSet<String> = sessions
-        .iter()
-        .filter_map(|row| row.get("id").and_then(Value::as_str))
-        .map(str::to_string)
-        .collect();
-    sessions.extend(extra.into_iter().filter(|row| {
-        row.get("id")
-            .and_then(Value::as_str)
-            .is_none_or(|id| !existing.contains(id))
-    }));
-    sessions.sort_by(|left, right| {
+    db_sessions.sort_by(|left, right| {
         let ts = |row: &Value| row.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);
         ts(right).cmp(&ts(left))
     });
+    let mut payload = legacy;
+    payload["sessions"] = Value::Array(db_sessions);
+    payload["skipped"] = json!(0);
+    payload
 }
 
 /// 列出**当前国内版 IDE 登录账号**可复制的会话（宿主列表入口）。

@@ -65,6 +65,21 @@ pub fn record(kind: &str, message: &str, detail: &str) {
     let _ = record_at(&error_log_path(), kind, message, detail, now_ms());
 }
 
+/// 向指定数据根写入一条错误日志（`<store_root>/error.log`）。
+///
+/// 供已经持有明确 `store_root` 的调用方使用（如清理流程的连带日志）：单元测试传入沙箱根时，
+/// 夹具错误只会落到沙箱，不会污染真实 `~/.workbuddy-shift/error.log`；生产环境
+/// `store_root` 与 [`crate::modules::config::store_dir`] 同源，行为与 [`record`] 一致。
+pub fn record_in(store_root: &Path, kind: &str, message: &str, detail: &str) {
+    let _ = record_at(
+        &store_root.join("error.log"),
+        kind,
+        message,
+        detail,
+        now_ms(),
+    );
+}
+
 /// 读取已有行；文件缺失 / 读不出（非 UTF-8 等）按空处理——日志可以丢，不能因此报错。
 fn read_lines(path: &Path) -> Vec<String> {
     let Ok(text) = std::fs::read_to_string(path) else {

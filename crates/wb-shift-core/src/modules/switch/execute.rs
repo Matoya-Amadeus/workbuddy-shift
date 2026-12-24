@@ -477,9 +477,13 @@ pub fn switch_account_with_tasks(
         .as_ref()
         .filter(|previous| account::get_str(previous, "id") != target_id)
     {
-        if let Some(adopted) = credential_owner::adopt_live_credentials(previous) {
-            if account::upsert_account(&adopted).is_ok() {
-                previous_live_verified = true;
+        // shift 槽正持有该账号（账号库 token 是 Shift 自己的 family）：不得用 WorkBuddy
+        // live 的 token 覆盖账号库；切走后的恢复交给桌面端快照（capture 已完成）。
+        if !credential_owner::shift_slot_active(previous) {
+            if let Some(adopted) = credential_owner::adopt_live_credentials(previous) {
+                if account::upsert_account(&adopted).is_ok() {
+                    previous_live_verified = true;
+                }
             }
         }
     }
@@ -497,6 +501,7 @@ pub fn switch_account_with_tasks(
             .as_ref()
             .filter(|_previous| previous_live_id.as_deref() != target_id.as_deref()),
         previous_live_verified,
+        credential_owner::OwnerHolder::WorkBuddy,
     ) {
         Ok(()) => true,
         Err(error) => {
@@ -510,7 +515,10 @@ pub fn switch_account_with_tasks(
     // 以 handoff_pending 拒绝下一次切回。只在确实保存成功时改判。
     if handoff_captured {
         if let Some(previous) = previous_live.as_ref() {
-            if let Err(error) = credential_owner::note_handoff_snapshot(previous) {
+            if let Err(error) = credential_owner::note_handoff_snapshot(
+                previous,
+                credential_owner::OwnerHolder::WorkBuddy,
+            ) {
                 eprintln!("[switch] 记录登录态快照所有权失败（切回仍会走 OAuth）：{error}");
             }
         }
@@ -547,6 +555,11 @@ pub fn switch_account_with_tasks(
         restored_from_snapshot = restored;
         if !restored {
             auth_file::write_back_credentials(&acc, variant)?;
+            // 明文写回成功：账号库这份 family 从 shift 槽转给 workbuddy 槽（若来自 shift）。
+            let _ = credential_owner::note_shift_family_transferred(
+                &acc,
+                credential_owner::OwnerHolder::WorkBuddy,
+            );
         }
     }
     if restart {

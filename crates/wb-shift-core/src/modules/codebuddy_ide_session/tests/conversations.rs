@@ -1,8 +1,10 @@
 // 新版会话库（`~/.codebuddy/codebuddy.db`）的单测：临时库 + 临时正文目录。
 
 use crate::modules::codebuddy_ide_session::conversations::{
-    conversation_account_uids_in, list_sessions_in, migrate_sessions_in, workspace_key_to_path,
+    account_has_rows_in, conversation_account_uids_in, list_sessions_in, migrate_sessions_in,
+    workspace_key_to_path,
 };
+use crate::modules::codebuddy_ide_session::list::merge_db_sessions;
 use rusqlite::Connection;
 use std::path::PathBuf;
 
@@ -74,6 +76,76 @@ fn list_new_store_sessions_only_for_current_account() {
     assert!(rows.iter().all(|row| row["id"] != ID_DST));
     assert!(rows.iter().all(|row| row["id"] != "dddddddd-1111-2222-3333-444444444444"));
 
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// 新版库对该账号已有记录时，旧目录树的幽灵会话（已删除/已归档/查无此记录）不得回流列表。
+#[test]
+fn db_account_rows_hide_legacy_ghost_sessions() {
+    let root = temp_root("legacy-ghost");
+    let db = root.join("codebuddy.db");
+    seed_db(&db);
+    assert!(account_has_rows_in(&db, SRC));
+    assert!(account_has_rows_in(&db, DST), "仅存在于库里的账号也算新版库已接管");
+    assert!(
+        !account_has_rows_in(&db, "00000000-0000-0000-0000-000000000000"),
+        "没有任何行的账号应回退旧树"
+    );
+    assert!(!account_has_rows_in(&root.join("missing.db"), SRC));
+    assert!(!account_has_rows_in(&db, "../escape"));
+
+    let legacy_row = |id: &str, title: &str| {
+        serde_json::json!({
+            "id": id,
+            "workspaceHash": "0123456789abcdef0123456789abcdef",
+            "title": title,
+            "updatedAt": 9_999,
+            "type": "craft",
+            "hasHistory": true,
+        })
+    };
+    let legacy = || {
+        serde_json::json!({
+            "sourceUid": SRC,
+            "sessions": [
+                legacy_row("legacy-ghost-1", "旧树已删会话"),
+                legacy_row(ID_A, "旧树里的同名会话"),
+            ],
+            "skipped": 2,
+            "dataRoot": "/tmp/legacy",
+        })
+    };
+
+    let db_rows = list_sessions_in(&db, None, SRC);
+    let merged = merge_db_sessions(legacy(), true, db_rows);
+    let ids: Vec<&str> = merged["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec![ID_B, ID_A], "只应保留新版库里的未删除会话: {merged}");
+    assert_eq!(merged["sourceUid"], SRC);
+    assert_eq!(merged["dataRoot"], "/tmp/legacy");
+    assert_eq!(merged["skipped"], 0);
+
+    // 新版库已接管但该账号只剩已删除/归档行：结果为空，旧树不能把幽灵带回来。
+    let hidden = merge_db_sessions(legacy(), true, Vec::new());
+    assert_eq!(hidden["sessions"].as_array().unwrap().len(), 0, "{hidden}");
+
+    // 新版库没有该账号的任何行（未升级/全新账号）：原样回退旧树。
+    let fallback = merge_db_sessions(legacy(), false, Vec::new());
+    assert_eq!(fallback, legacy());
+}
+
+#[test]
+fn account_rows_detection_requires_conversations_table() {
+    let root = temp_root("no-table");
+    let db = root.join("codebuddy.db");
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch("CREATE TABLE other (id TEXT);").unwrap();
+    drop(conn);
+    assert!(!account_has_rows_in(&db, SRC));
     let _ = std::fs::remove_dir_all(&root);
 }
 

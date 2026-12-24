@@ -320,6 +320,8 @@ export default function AccountsPage() {
       {/* T08/T09/T10：顶部续期状态条（只读 / 迁移期 / 官方客户端持有 / 结果未知 / 已吊销）。 */}
       <RenewalStatusBanner
         controller={renewal}
+        // 与页面列表 / 待办队列同档位口径：只统计当前档位的账号。
+        variant={page.effectiveVariant ?? undefined}
         // 演示模式没有后端：不给队列入口，保持截图态与改动前一致。
         guide={
           page.demoMode

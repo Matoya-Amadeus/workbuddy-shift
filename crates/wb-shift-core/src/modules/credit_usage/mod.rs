@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use crate::modules::account::{account_display_name, load_accounts, variant_of};
 use crate::modules::config::{
@@ -17,12 +18,21 @@ use crate::modules::config::{
 };
 use crate::modules::locks;
 use crate::modules::official_usage;
+use crate::modules::session_link::{try_lock_file, FileLock, LockError};
 use crate::modules::variant::WbVariant;
 
 pub const CREDIT_SNAPSHOT_RETENTION_DAYS: i64 = 90;
 pub const CREDIT_SNAPSHOT_MAX_RECORDS: usize = 5_000;
 pub const CREDIT_SNAPSHOT_DEDUPE_WINDOW_MS: i64 = 5 * 60 * 1000;
 const CREDIT_STATS_MAX_EVENTS: usize = 200;
+
+/// 快照写的跨进程锁文件（落 `<store>/locks/`）：桌面端与 WebUI/CLI 是两个进程，
+/// 进程内 `Mutex` 串行不了「读文件 → 去重 → 写回」这段读改写；不跨进程互斥时两个宿主
+/// 同时刷新积分会各自读到同一份旧快照、各写一条同值记录。
+const SNAPSHOT_FILE_LOCK_NAME: &str = "credit_usage_snapshots.lock";
+/// 抢跨进程快照锁的退避次数与间隔：锁只覆盖一次毫秒级读写，等待上限约 1 秒。
+const SNAPSHOT_FILE_LOCK_RETRIES: usize = 50;
+const SNAPSHOT_FILE_LOCK_RETRY_WAIT: Duration = Duration::from_millis(20);
 
 static SNAPSHOT_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
@@ -35,6 +45,9 @@ struct Snapshot {
     remaining: f64,
     /// 快照所属档位；旧数据无该字段时按国内版解释（零迁移）。
     variant: WbVariant,
+    /// 余额口径签名（`"summary"` / `"resources"`）；旧数据无该字段时按 `resources`
+    /// （旧明细求和口径）解释（零迁移）。口径不同的相邻快照只换基线、不计消耗。
+    basis: String,
 }
 
 #[derive(Clone, Debug)]
@@ -87,6 +100,8 @@ fn snapshot_from_value(value: &Value) -> Option<Snapshot> {
         remaining,
         // 旧快照没有 `variant` 字段：按国内版解释（历史数据零迁移）。
         variant: WbVariant::parse(value.get("variant").and_then(Value::as_str)),
+        // 旧快照没有 `basis` 字段：按旧明细求和口径（`resources`）解释（零迁移）。
+        basis: non_empty_string(value.get("basis")).unwrap_or_else(|| "resources".to_string()),
     })
 }
 
@@ -97,6 +112,7 @@ fn snapshot_value(
     total: f64,
     remaining: f64,
     variant: WbVariant,
+    basis: &str,
 ) -> Value {
     json!({
         "ts": ts,
@@ -105,6 +121,7 @@ fn snapshot_value(
         "total": total.max(0.0),
         "remaining": remaining.max(0.0),
         "variant": variant.as_str(),
+        "basis": basis,
     })
 }
 
@@ -125,6 +142,7 @@ fn should_suppress_duplicate(
     total: f64,
     remaining: f64,
     at_ms: i64,
+    basis: &str,
 ) -> bool {
     let Some(latest) = snapshots
         .iter()
@@ -135,10 +153,14 @@ fn should_suppress_duplicate(
         return false;
     };
 
-    latest.ts <= at_ms
-        && at_ms - latest.ts <= CREDIT_SNAPSHOT_DEDUPE_WINDOW_MS
+    // 按绝对间隔比较：并发写者或跨进程时钟差可能让磁盘上已落盘的记录比本次 `at_ms`
+    // 略新；只认 `latest.ts <= at_ms` 会把它当成「不是重复」再插一条同值快照。
+    (at_ms - latest.ts).abs() <= CREDIT_SNAPSHOT_DEDUPE_WINDOW_MS
         && (latest.total - total).abs() < f64::EPSILON
         && (latest.remaining - remaining).abs() < f64::EPSILON
+        // 同值但口径不同不能去重：否则换口径的基线快照被吞，下一条同口径快照的
+        // 下降会被跨口径规则误跳（丢真实消耗）。
+        && latest.basis == basis
 }
 
 fn normalize_snapshots(snapshots: &[Value], at_ms: i64) -> Vec<Value> {
@@ -147,13 +169,46 @@ fn normalize_snapshots(snapshots: &[Value], at_ms: i64) -> Vec<Value> {
         .iter()
         .filter_map(|value| {
             let snapshot = snapshot_from_value(value)?;
-            (snapshot.ts >= cutoff && snapshot.ts <= at_ms).then_some(value.clone())
+            // 只按保留期过滤，不按 `ts <= at_ms` 截断：时间戳略新于本次 `at_ms` 的记录
+            // 属于另一位并发写者，删掉它等于丢掉一条已落盘的观察。
+            (snapshot.ts >= cutoff).then_some(value.clone())
         })
         .collect();
+    // 按时间升序后再截断上限，保证丢弃的永远是最旧记录（并发写入不再保证文件内有序）。
+    kept.sort_by_key(|value| snapshot_from_value(value).map(|snapshot| snapshot.ts));
     if kept.len() > CREDIT_SNAPSHOT_MAX_RECORDS {
         kept.drain(..kept.len() - CREDIT_SNAPSHOT_MAX_RECORDS);
     }
     kept
+}
+
+/// 跨进程快照写互斥的获取结果。
+enum SnapshotFileLock {
+    /// 已持有；随值离开作用域自动释放。
+    Held(FileLock),
+    /// 等满退避时间仍被其它进程占用：放弃本次写入（对方会写下同一次观察）。
+    Busy,
+    /// 锁文件不可用（权限 / 磁盘）：退回进程内互斥继续写，不让积分统计整条失效。
+    Unavailable,
+}
+
+fn acquire_snapshot_file_lock() -> SnapshotFileLock {
+    let path = store_dir().join("locks").join(SNAPSHOT_FILE_LOCK_NAME);
+    for attempt in 0..SNAPSHOT_FILE_LOCK_RETRIES {
+        match try_lock_file(&path) {
+            Ok(lock) => return SnapshotFileLock::Held(lock),
+            Err(LockError::Busy) => {
+                if attempt + 1 < SNAPSHOT_FILE_LOCK_RETRIES {
+                    std::thread::sleep(SNAPSHOT_FILE_LOCK_RETRY_WAIT);
+                }
+            }
+            Err(LockError::Unavailable(reason)) => {
+                eprintln!("[积分统计] 无法建立快照写入互斥，退回进程内串行：{reason}");
+                return SnapshotFileLock::Unavailable;
+            }
+        }
+    }
+    SnapshotFileLock::Busy
 }
 
 /// 写入一个成功的资源观察值。
@@ -166,17 +221,27 @@ pub fn record_snapshot(
     total: f64,
     remaining: f64,
     variant: WbVariant,
+    basis: &str,
 ) -> bool {
     let account_id = account_id.trim();
     if account_id.is_empty() {
         return false;
     }
 
-    let at_ms = now_ms();
     // 纯串行化守卫（`Mutex<()>`）：中毒不携带数据，取回后继续写快照。
     let _guard = locks::recover(&SNAPSHOT_WRITE_LOCK);
+    // 跨进程互斥覆盖「读快照 → 去重判定 → 原子写回」。拿不到（其它进程正在写）就放弃
+    // 本次观察：对方写下的正是同一次取样，不会丢余额变化。
+    let _file_lock = match acquire_snapshot_file_lock() {
+        SnapshotFileLock::Held(lock) => Some(lock),
+        SnapshotFileLock::Busy => return false,
+        SnapshotFileLock::Unavailable => None,
+    };
+    // 时间戳在持锁之后取：锁外先取再等锁时，可能比先落盘的记录更旧，去重窗口与
+    // 归一化都会错位。
+    let at_ms = now_ms();
     let snapshots = load_snapshots();
-    if should_suppress_duplicate(&snapshots, account_id, total, remaining, at_ms) {
+    if should_suppress_duplicate(&snapshots, account_id, total, remaining, at_ms, basis) {
         return false;
     }
 
@@ -188,6 +253,7 @@ pub fn record_snapshot(
         total,
         remaining,
         variant,
+        basis,
     ));
     if kept.len() > CREDIT_SNAPSHOT_MAX_RECORDS {
         kept.drain(..kept.len() - CREDIT_SNAPSHOT_MAX_RECORDS);
@@ -215,4 +281,5 @@ mod tests {
     use super::collect::*;
     use super::project::*;
     include!("tests/project.rs");
+    include!("tests/dedupe.rs");
 }

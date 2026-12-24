@@ -329,21 +329,46 @@ pub async fn oauth_poll(login_id: &str) -> Value {
             Ok(meta) => meta,
             Err(error) => return fail_oauth(login_id, error),
         },
-        None => match account::save_collected_account(account) {
-            Ok(saved) => {
-                // 首次扫码添加 = 新授权 family：所有权归 Shift（只读设备仍会被 role 闸门拦住）。
-                if let Err(error) = crate::modules::credential_owner::note_oauth_relogin(&saved) {
-                    return fail_oauth(
-                        login_id,
-                        format!(
-                            "账号已保存，但续期所有权状态写入失败（后续续期会被闸门暂停）：{error}"
-                        ),
-                    );
+        None => {
+            // 合并前按 uid 找旧记录指纹：重登后只清与该旧 family 同指纹的客户端快照
+            // （新账号无旧指纹 → 不删任何快照；另一客户端独立 family 的快照保留）。
+            let previous_fingerprint = account
+                .get("uid")
+                .and_then(Value::as_str)
+                .filter(|uid| !uid.is_empty())
+                .and_then(|uid| {
+                    crate::modules::account::load_accounts()
+                        .into_iter()
+                        .find(|existing| existing.get("uid").and_then(Value::as_str) == Some(uid))
+                        .map(|existing| {
+                            crate::modules::credential_owner::credential_fingerprint_of(&existing)
+                        })
+                })
+                .unwrap_or_default();
+            match account::save_collected_account(account) {
+                Ok(saved) => {
+                    // 首次扫码添加 = 新授权 family：所有权归 Shift（只读设备仍会被 role 闸门拦住）。
+                    if let Err(error) =
+                        crate::modules::credential_owner::note_oauth_relogin_replacing(
+                            &saved,
+                            Some(previous_fingerprint.as_str()),
+                        )
+                    {
+                        return fail_oauth(
+                            login_id,
+                            format!(
+                                "账号已保存，但续期所有权状态写入失败（后续续期会被闸门暂停）：{error}"
+                            ),
+                        );
+                    }
+                    // 该账号若正是 CodeBuddy IDE 当前登录账号：把新代同步写回 IDE 并记
+                    // owner=official_client；否则不动 IDE。失败只记日志，不影响本次登录结果。
+                    let _ = relogin::sync_relogin_credentials_to_ide(&saved);
+                    account::account_meta(&saved)
                 }
-                account::account_meta(&saved)
+                Err(error) => return fail_oauth(login_id, format!("保存账号失败: {error}")),
             }
-            Err(error) => return fail_oauth(login_id, format!("保存账号失败: {error}")),
-        },
+        }
     };
 
     // 账号已经写回：先返回成功结果；写回轮询记录只是让后续重复轮询读到同一结果，

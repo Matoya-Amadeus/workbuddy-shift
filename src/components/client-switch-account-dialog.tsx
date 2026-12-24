@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Loader2 } from "lucide-react";
+import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -29,10 +30,12 @@ import { SwitchSyncSummary } from "@/components/switch-sync-summary";
 import { SwitchUnsyncedGuard } from "@/components/switch-unsynced-guard";
 import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
+import { clientSwitchPrecheck, switchClientLoginAction } from "@/lib/renewal-switch-precheck";
 import { toggleGroupSelection, toggleSessionSelection, toggleSetKey } from "@/lib/session-selection";
 import { switchAccountSummary, sessionActionLabels } from "@/lib/switch-account-summary";
 import type {
   AccountMeta,
+  RenewalOwnershipReader,
   SessionLinkPreviewGroup,
   SessionSyncSelection,
   VscodeSession,
@@ -61,6 +64,8 @@ interface Props {
    * 因此组件只做这一处分流，两个 tab、摘要与空态保持一份。
    */
   variant?: WbVariant;
+  /** 续期所有权快照读取器（仅 CodeBuddy IDE 通道使用；缺省时由执行闸门兜底）。 */
+  renewal?: RenewalOwnershipReader;
   /** 切换完成后刷新列表 */
   onDone?: () => void;
 }
@@ -97,9 +102,43 @@ export function ClientSwitchAccountDialog({
   account,
   status,
   variant,
+  renewal,
   onDone,
 }: Props) {
   const isVscode = client === "vscode";
+  // 仅 CodeBuddy IDE 通道做逐客户端预检（VS Code 扩展不走凭据所有权闸门）。
+  const switchClient = isVscode ? null : "codebuddy_ide";
+  const refreshRenewal = renewal?.refresh;
+  const switchPrecheck = clientSwitchPrecheck(
+    switchClient && account ? renewal?.map.get(account.id) : undefined,
+    switchClient ?? "codebuddy_ide",
+  );
+  const loginAction = switchClientLoginAction("codebuddy_ide");
+  /**
+   * 被拦时：先保存 IDE 当前账号的登录态快照，再本地退出并打开登录页，
+   * 让用户用目标账号原生扫码登录一次（拿到独立授权，不碰 WorkBuddy）。
+   */
+  async function openIdeForLogin() {
+    if (!account || !switchClient) return;
+    setLoginPreparing(true);
+    try {
+      const res = await api.prepareCodebuddyIdeLogin(account.id);
+      toast.info(
+        res.alreadyLoggedIn
+          ? `CodeBuddy IDE 已登录「${displayName(account)}」，已切换到前台。`
+          : `已打开 CodeBuddy IDE 登录页，请用「${displayName(account)}」扫码登录一次；${
+              res.previousSnapshotSaved
+                ? `原登录账号「${res.previousAccount || "已保存"}」的登录态已保存，可随时切回。`
+                : "不会影响 WorkBuddy 的登录状态。"
+            }`,
+      );
+      onOpenChange(false);
+    } catch (e) {
+      setError(api.asError(e));
+    } finally {
+      setLoginPreparing(false);
+    }
+  }
   /** CodeBuddy IDE 国际版档位：会话列表 / 关联预览 / 切换接口都走 `codebuddy-ide` 通道。 */
   const intl = client === "codebuddy-ide" && variant !== undefined && variantUsesIntlCodebuddyIde(variant);
   const [sessions, setSessions] = useState<VscodeSession[]>([]);
@@ -114,6 +153,7 @@ export function ClientSwitchAccountDialog({
   /** 自动关闭并重开 VS Code：默认开启，持久化到 localStorage。 */
   const [autoRestart, setAutoRestart] = useState<boolean>(() => (isVscode ? readAutoRestart() : true));
   const [busy, setBusy] = useState(false);
+  const [loginPreparing, setLoginPreparing] = useState(false);
   const [error, setError] = useState("");
   /** 当前 tab：与 WorkBuddy 切换弹窗同一顺序与默认值（关联会话在前）。 */
   const [tab, setTab] = useState<"links" | "copy">("links");
@@ -161,6 +201,12 @@ export function ClientSwitchAccountDialog({
       })
       .finally(() => setLoadingSessions(false));
   }, [open, account, isVscode, intl]);
+
+  // 打开即重读所有权快照（仅 CodeBuddy IDE 通道）：预检必须反映刚在 IDE 里登录/退出的状态。
+  useEffect(() => {
+    if (!open || !account || !switchClient) return;
+    refreshRenewal?.();
+  }, [open, account, switchClient, refreshRenewal]);
 
   const groups = useMemo(() => buildGroups(sessions), [sessions]);
   const sessionById = useMemo(() => {
@@ -239,6 +285,7 @@ export function ClientSwitchAccountDialog({
 
   /** 确认入口：有可快进项却一项没勾时先拦一次；选择「仍然切换」后本次弹窗内不再打扰。 */
   function requestConfirm() {
+    if (!switchPrecheck.allowed) return;
     if (needsGuard && !guardDismissed) {
       setGuardOpen(true);
       return;
@@ -441,6 +488,29 @@ export function ClientSwitchAccountDialog({
             <div className="min-h-0 space-y-3 overflow-y-auto">{copyTabContent}</div>
           )}
 
+          {!switchPrecheck.allowed && (
+            <Alert variant="warning" className="min-w-0 break-all">
+              <AlertDescription className="min-w-0 break-all">
+                {switchPrecheck.message || "当前状态不允许切到该客户端账号，请按提示处理后重试。"}
+                {switchClient && account && (
+                  <div className="mt-3 space-y-1">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={loginPreparing}
+                      onClick={() => void openIdeForLogin()}
+                    >
+                      {loginPreparing ? "正在打开登录页…" : loginAction.label}
+                    </Button>
+                    <div className="text-xs text-muted-foreground">
+                      会先保存当前 CodeBuddy IDE 登录态再进入登录页；已登录的 WorkBuddy 不受影响。
+                    </div>
+                  </div>
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
           {error && (
             <Alert variant="destructive" className="min-w-0 break-all">
               <AlertDescription className="min-w-0 break-all">{error}</AlertDescription>
@@ -460,7 +530,7 @@ export function ClientSwitchAccountDialog({
             {/* 勾了复制却没选会话时仍然拦住；只要还有同步项可执行就允许确认。 */}
             <Button
               onClick={requestConfirm}
-              disabled={busy || (copyEnabled && copyCount === 0 && syncCount === 0)}
+              disabled={busy || !switchPrecheck.allowed || (copyEnabled && copyCount === 0 && syncCount === 0)}
             >
               {busy ? "切换中…" : "确认切换"}
             </Button>

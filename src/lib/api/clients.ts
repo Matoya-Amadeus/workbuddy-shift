@@ -38,6 +38,40 @@ export function openClient(
   return call("open_client", { kind, variant: variant ?? null });
 }
 
+/**
+ * 为指定账号在 WorkBuddy 原生登录准备登录页：先保存当前 WorkBuddy 登录态快照，
+ * 再关闭 WorkBuddy、移开认证文件并重新打开（客户端会进入登录页）。
+ */
+export function prepareWorkbuddyLogin(accountId: string): Promise<{
+  ok: boolean;
+  alreadyLoggedIn: boolean;
+  kind: string;
+  variant: string;
+  previousAccount: string;
+  previousSnapshotSaved: boolean;
+  movedAuthFiles: number;
+}> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("prepare_workbuddy_login", { accountId });
+}
+
+/**
+ * 为指定账号在 CodeBuddy IDE 原生登录准备登录页：先保存当前 IDE 登录态快照，
+ * 再关闭 IDE、只删除 auth secret 行（本地登出、不吊销服务端会话）并重新打开。
+ */
+export function prepareCodebuddyIdeLogin(accountId: string): Promise<{
+  ok: boolean;
+  alreadyLoggedIn: boolean;
+  kind: string;
+  variant: string;
+  previousAccount: string;
+  previousSnapshotSaved: boolean;
+  removedSecretRows: number;
+}> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("prepare_codebuddy_ide_login", { accountId });
+}
+
 export function installCodebuddyCliHelper(): Promise<CodeBuddyCliInstallResult> {
   return call("install_codebuddy_cli_helper");
 }

@@ -34,6 +34,7 @@ import { useSwitchProject, type SwitchProjectPlan } from "@/components/switch-ac
 import { TAB_TRIGGER_CLASS, tabCount } from "@/components/switch-account-tabs";
 import * as api from "@/lib/api";
 import { displayName } from "@/lib/account-display";
+import { clientSwitchPrecheck, switchClientLoginAction } from "@/lib/renewal-switch-precheck";
 import { toggleGroupSelection, toggleSessionSelection, toggleSetKey } from "@/lib/session-selection";
 import { switchAccountSummary } from "@/lib/switch-account-summary";
 import { isDefaultArchiveSyncEnabled } from "@/lib/sync-prefs";
@@ -44,6 +45,7 @@ import { useAccountsStore } from "@/stores/accounts";
 import type {
   AccountMeta,
   AutomationTasksSummary,
+  RenewalOwnershipReader,
   Session,
   SessionLinkPreviewGroup,
   SessionSyncSelection,
@@ -54,18 +56,21 @@ interface Props {
   onOpenChange: (open: boolean) => void;
   /** 目标账号 */
   account: AccountMeta | null;
+  /** 续期所有权快照读取器：打开弹窗即预检「能否切到目标账号」，缺失时由执行闸门兜底。 */
+  renewal?: RenewalOwnershipReader;
   /** 切换完成后刷新列表 */
   onDone?: () => void;
 }
 
 /** 切换账号弹窗：可勾选当前账号的会话复制到目标账号（路径 B）。 */
-export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Props) {
+export function SwitchAccountDialog({ open, onOpenChange, account, renewal, onDone }: Props) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [loadingSessions, setLoadingSessions] = useState(false);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   /** 展开的节点：任务 / 空间 / 文件夹。默认全部收起。 */
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
+  const [loginPreparing, setLoginPreparing] = useState(false);
   const [error, setError] = useState("");
   const [currentUid, setCurrentUid] = useState<string | null>(null);
   /**
@@ -106,6 +111,40 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
 
   const variant = accountVariant(account);
   const accountId = account?.id;
+  const refreshRenewal = renewal?.refresh;
+  // 逐客户端切号预检（只读，后端同源判定）：打开弹窗即禁用「确认切换」并显示准确原因，
+  // 不再等点击后才在错误框里看到被拦；旧后端无该字段时 allowed=true，仍由执行闸门兜底。
+  const switchPrecheck = clientSwitchPrecheck(
+    accountId ? renewal?.map.get(accountId) : undefined,
+    "workbuddy",
+  );
+  const loginAction = switchClientLoginAction("workbuddy");
+  /**
+   * 被拦时：先保存 WorkBuddy 当前账号的登录态快照，再退出当前登录并打开登录页，
+   * 让用户用目标账号原生扫码登录一次（拿到独立授权，不碰 CodeBuddy IDE）。
+   */
+  async function openWorkbuddyForLogin() {
+    if (!account) return;
+    setLoginPreparing(true);
+    setError("");
+    try {
+      const res = await api.prepareWorkbuddyLogin(account.id);
+      toast.info(
+        res.alreadyLoggedIn
+          ? `WorkBuddy 已登录「${displayName(account)}」，已切换到前台。`
+          : `已打开 WorkBuddy 登录页，请用「${displayName(account)}」扫码登录一次；${
+              res.previousSnapshotSaved
+                ? `原登录账号「${res.previousAccount || "已保存"}」的登录态已保存，可随时切回。`
+                : "不会影响 CodeBuddy IDE 的登录状态。"
+            }`,
+      );
+      onOpenChange(false);
+    } catch (e) {
+      setError(api.asError(e));
+    } finally {
+      setLoginPreparing(false);
+    }
+  }
   const accounts = useAccountsStore((store) => store.accounts);
   const [projectListVersion, setProjectListVersion] = useState(0);
   // 项目列表读「当前登录账号」；目标账号只用于预览/执行。两者不能混用。
@@ -183,6 +222,12 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     return () => { cancelled = true; };
   }, [open, accountId, variant]);
 
+  // 打开即重读所有权快照：预检结论必须反映最新状态（可能刚在客户端里登录或重登）。
+  useEffect(() => {
+    if (!open || !accountId) return;
+    refreshRenewal?.();
+  }, [open, accountId, refreshRenewal]);
+
   // 任务数只依赖「当前登录账号」：拿到 uid 后查一次，查不到就静默（不打扰切换）。
   useEffect(() => {
     if (!open || !currentUid) {
@@ -249,7 +294,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   }
 
   async function doSwitch() {
-    if (!account || (projectSelected && !projectPlan)) return;
+    if (!account || (projectSelected && !projectPlan) || !switchPrecheck.allowed) return;
     setBusy(true);
     setProgress("正在切换账号…");
     setError("");
@@ -436,6 +481,32 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
               </AlertDescription>
             </Alert>
           )}
+          {/* 切号预检：打开即告知不可切的原因并禁用确认按钮（不再等点击后红框）。 */}
+          {!switchPrecheck.allowed && (
+            <Alert variant="warning" className="min-w-0 shrink-0">
+              <TriangleAlert />
+              <AlertTitle>暂时无法切换到「{account ? displayName(account) : "该账号"}」</AlertTitle>
+              <AlertDescription className="min-w-0 break-all">
+                {switchPrecheck.message || "当前状态不允许切到该客户端账号，请按提示处理后重试。"}
+                {account && (
+                  <div className="mt-3 space-y-1">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={loginPreparing}
+                      onClick={() => void openWorkbuddyForLogin()}
+                    >
+                      {loginPreparing ? "正在打开登录页…" : loginAction.label}
+                    </Button>
+                    <div className="text-xs text-muted-foreground">
+                      会先保存当前 WorkBuddy 登录态再进入登录页；已登录的 CodeBuddy IDE 不受影响。
+                    </div>
+                  </div>
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
           {/* 常驻提示区：切换错误 / 权限 / 关联检查失败不随 tab 切换隐藏。 */}
           <SwitchAccountPermissionAlert
             error={error}
@@ -545,7 +616,10 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
             <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
               取消
             </Button>
-            <Button onClick={requestConfirm} disabled={busy || (projectSelected && !projectPlan)}>
+            <Button
+              onClick={requestConfirm}
+              disabled={busy || !switchPrecheck.allowed || (projectSelected && !projectPlan)}
+            >
               {busy ? "切换中…" : "确认切换"}
             </Button>
           </div>

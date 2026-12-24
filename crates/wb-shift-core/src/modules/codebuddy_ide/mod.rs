@@ -70,7 +70,7 @@ fn save_state(state: &Value) -> Result<(), String> {
     atomic_write(&path, &content).map_err(|e| e.to_string())
 }
 
-fn set_active_account_id(account_id: &str) -> Result<(), String> {
+pub(crate) fn set_active_account_id(account_id: &str) -> Result<(), String> {
     let mut state = load_state();
     if let Some(obj) = state.as_object_mut() {
         obj.insert("activeAccountId".to_string(), json!(account_id));
@@ -97,14 +97,23 @@ fn windows_image_stem(name: &str) -> &str {
     }
 }
 
-/// 精确映像名：`CodeBuddy`（忽略 .exe / 路径 / 大小写）。
+/// Windows 国际版 IDE 运行映像名（忽略 .exe / 路径 / 大小写）。
+///
+/// 2026-12-23 新版 CodeBuddy 国际版（安装包 `WorkBuddyCode-...exe`，产品名 "WorkBuddy Code"）
+/// 安装为 `%LOCALAPPDATA%\Programs\WorkBuddy Code\WorkBuddy Code.exe`，进程映像名从
+/// `CodeBuddy` 变为 `WorkBuddy Code`；旧版 `CodeBuddy.exe` 继续兼容。
+const INTL_IDE_IMAGE_STEMS: [&str; 2] = ["CodeBuddy", "WorkBuddy Code"];
+
 #[cfg_attr(not(any(test, target_os = "windows")), allow(dead_code))]
 fn is_codebuddy_ide_image_name(name: &str) -> bool {
-    windows_image_stem(name).eq_ignore_ascii_case("CodeBuddy")
+    let stem = windows_image_stem(name);
+    INTL_IDE_IMAGE_STEMS
+        .iter()
+        .any(|candidate| stem.eq_ignore_ascii_case(candidate))
 }
 
 fn is_plain_codebuddy_image_name(name: &str) -> bool {
-    windows_image_stem(name).eq_ignore_ascii_case("CodeBuddy")
+    is_codebuddy_ide_image_name(name)
 }
 
 /// 路径是否含独立目录分量 `CodeBuddy CN`（国内 IDE，不是国际版 `CodeBuddy`）。
@@ -221,8 +230,8 @@ fn windows_ide_fallback_exe_candidates(
             out.push(p);
         }
     };
-    let folders = ["CodeBuddy"];
-    let exe_names = ["CodeBuddy.exe", "CodeBuddy.exe"];
+    let folders = ["CodeBuddy", "WorkBuddy Code"];
+    let exe_names = ["CodeBuddy.exe", "WorkBuddy Code.exe"];
     let mut push_install = |base: PathBuf| {
         for folder in folders {
             for exe in exe_names {
@@ -293,7 +302,10 @@ fn windows_ide_process_rows() -> Vec<process::WindowsProcessRow> {
     let self_pid = std::process::id();
     // 无 WMI 首选：Toolhelp32 快照 + 映像名精确匹配（旧的 `Get-CimInstance Win32_Process`
     // 在 WMI 不可用 / 权限受限时整段返回空，容易误判「未运行」）。
-    let snapshot = process::snapshot_rows_for_images(&["CodeBuddy.exe".to_string()]);
+    let snapshot = process::snapshot_rows_for_images(&[
+        "CodeBuddy.exe".to_string(),
+        "WorkBuddy Code.exe".to_string(),
+    ]);
     let kept: Vec<_> = snapshot
         .into_iter()
         .filter(|row| row.pid != self_pid && keep_windows_ide_row(row))
@@ -302,8 +314,9 @@ fn windows_ide_process_rows() -> Vec<process::WindowsProcessRow> {
         return kept;
     }
     // 兜底：tasklist 映像名（快照不可用 / 句柄耗尽的环境）。
-    process::windows_tasklist_image_rows("CodeBuddy.exe")
-        .into_iter()
+    let mut rows = process::windows_tasklist_image_rows("CodeBuddy.exe");
+    rows.extend(process::windows_tasklist_image_rows("WorkBuddy Code.exe"));
+    rows.into_iter()
         .filter(|row| row.pid != self_pid && keep_windows_ide_row(row))
         .collect()
 }
@@ -320,7 +333,7 @@ fn windows_ide_registry_exe_candidates() -> Vec<PathBuf> {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $out = @()
-$names = @('CodeBuddy.exe', 'CodeBuddy.exe')
+$names = @('CodeBuddy.exe', 'WorkBuddy Code.exe')
 $appHives = @(
   'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
   'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths',
@@ -348,14 +361,15 @@ foreach ($hive in $unHives) {
     if (-not $dn) { return }
     $dnl = [string]$dn
     if ($dnl -match 'workbuddy-shift') { return }
+    if ($dnl -match 'WorkBuddy AI') { return }
     if ($dnl -match 'CodeBuddy CN') { return }
-    if ($dnl -notmatch 'CodeBuddy') { return }
+    if ($dnl -notmatch 'CodeBuddy|WorkBuddy Code') { return }
     $icon = $_.GetValue('DisplayIcon')
     if ($icon) { $out += [string]$icon }
     $loc = $_.GetValue('InstallLocation')
     if ($loc) {
       $out += [string](Join-Path $loc 'CodeBuddy.exe')
-      $out += [string](Join-Path $loc 'CodeBuddy.exe')
+      $out += [string](Join-Path $loc 'WorkBuddy Code.exe')
     }
   }
 }

@@ -273,6 +273,21 @@ async fn authenticated_request(
     (resp, working_account)
 }
 
+/// 切号前令牌探活用的只读查询请求：(URL, 鉴权头)。
+///
+/// 复用积分 summary 的域名选择与资源头（`X-Client-Platform: web` 等），与
+/// `fetch_new_resource_responses` 打的是同一端点——服务端对失效 AT 返回 401，
+/// 已由 `error.log`（`source=credits hop=summary http_status=401`）实证。
+/// 只构造请求，不发送、不刷新、不写审计。
+pub(crate) fn probe_request(
+    account: &Value,
+) -> (String, std::collections::HashMap<String, String>) {
+    let base = api_base_for(account);
+    let url = format!("{base}{RESOURCE_SUMMARY_PATH}");
+    let headers = resource_auth_headers(account, request_origin(&url));
+    (url, headers)
+}
+
 pub(super) fn request_origin(url: &str) -> &'static str {
     // Origin 跟随本次请求 host（契约不变）；新增国际版域后必须同步登记，
     // 否则国际版请求会带上国内 Origin 并被网关的一致性校验拒绝。

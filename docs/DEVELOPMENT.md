@@ -195,7 +195,11 @@ cargo test -p wb-shift-core --lib -- r10_sample_meta_rewrite_diff_rate -- --igno
    `Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run` 下的同名审批值。
    NSIS 正常卸载清理两项，更新模式保留登录自启设置。
 4. 签名密钥（自动更新用）存放于 `~/.workbuddy-shift/workbuddy-shift-updater.key`，
-   构建脚本通过 `TAURI_SIGNING_PRIVATE_KEY` 注入；CI 用仓库 secrets。
+   构建脚本 `scripts/build-app.sh` 自动读取并注入 `TAURI_SIGNING_PRIVATE_KEY`（口令默认
+   `workbuddy-shift-dev`，可用 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 覆盖；密钥路径可用
+   `WORKBUDDY_SHIFT_UPDATER_KEY` 覆盖）；CI 用仓库 secrets。`pnpm run build:app`（debug）
+   在密钥缺失时自动跳过 updater 签名产物（`bundle.createUpdaterArtifacts=false`），
+   只构建本地 `.app`；`pnpm run build:app:release` 仍强制要求私钥，缺失直接失败。
 5. 本机 macOS 打包：`pnpm run build:app(:release)`（`scripts/fix-app.sh` 用 glob 定位
    真实 `.app`，不再写死名字）。
 6. 手动生成更新清单（本地/离线排查用）：

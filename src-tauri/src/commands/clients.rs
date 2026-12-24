@@ -55,6 +55,28 @@ pub async fn open_client(kind: String, variant: Option<String>) -> Result<Value,
         .map_err(|error| format!("打开客户端失败: {error}"))?
 }
 
+/// `POST /api/clients/prepare-workbuddy-login` —— 为指定账号在 WorkBuddy 中原生登录
+/// 准备登录页（先保存当前登录态快照 → 关闭 WorkBuddy → 移开认证文件 → 重新打开）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn prepare_workbuddy_login(account_id: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        wb_shift_core::modules::switch::prepare_workbuddy_login(&account_id)
+    })
+    .await
+    .map_err(|error| format!("准备 WorkBuddy 登录页失败: {error}"))?
+}
+
+/// `POST /api/clients/prepare-codebuddy-ide-login` —— 为指定账号在 CodeBuddy IDE 中
+/// 原生登录准备登录页（保存当前 IDE 快照 → 关闭 IDE → 只删 auth secret 行 → 重新打开）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn prepare_codebuddy_ide_login(account_id: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        wb_shift_core::modules::switch::prepare_codebuddy_ide_login(&account_id)
+    })
+    .await
+    .map_err(|error| format!("准备 CodeBuddy IDE 登录页失败: {error}"))?
+}
+
 /// POST /api/codebuddy-cli/install-helper —— 显式安装/升级 CLI helper。
 #[tauri::command]
 pub async fn install_codebuddy_cli_helper(app: tauri::AppHandle) -> Result<Value, String> {

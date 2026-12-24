@@ -53,7 +53,7 @@ fn save_state(state: &Value) -> Result<(), String> {
     atomic_write(&path, &content).map_err(|e| e.to_string())
 }
 
-fn set_active_account_id(account_id: &str) -> Result<(), String> {
+pub(crate) fn set_active_account_id(account_id: &str) -> Result<(), String> {
     let mut state = load_state();
     if let Some(obj) = state.as_object_mut() {
         obj.insert("activeAccountId".to_string(), json!(account_id));
@@ -412,6 +412,8 @@ fn windows_cn_exe_path_resolved() -> Option<PathBuf> {
 mod session_link;
 mod status;
 mod switch;
+mod switch_probe;
+mod switch_watch;
 
 pub use session_link::build_session_json;
 #[allow(unused_imports)]
@@ -420,9 +422,14 @@ pub use status::{
     active_cn_ide_uid, codebuddy_cn_app_path, detect_current_account, is_codebuddy_cn_running,
     status,
 };
-pub use switch::{close_codebuddy_cn, launch_codebuddy_cn, switch_account};
 #[allow(unused_imports)]
-pub(crate) use switch::{inject_session_and_finish, validate_switch_target};
+pub(crate) use switch::{
+    client_switch_path_to_ide_write_path, current_uid_is_target, evaluate_write_path,
+    inject_session_and_finish, outgoing_account_from_secret, precheck_ide_switch,
+    prepare_switch_target_before_close, previous_live_account, reconcile_ide_newer_generation,
+    validate_switch_target, verify_plaintext_snapshot_current, IdeWritePath,
+};
+pub use switch::{close_codebuddy_cn, launch_codebuddy_cn, switch_account};
 
 #[cfg(test)]
 mod tests {
@@ -435,4 +442,7 @@ mod tests {
     #[allow(unused_imports)]
     use super::switch::*;
     include!("tests/switch.rs");
+    include!("tests/switch_probe.rs");
+    include!("tests/session_link_shape.rs");
+    include!("tests/switch_watch.rs");
 }

@@ -112,7 +112,8 @@ pub(super) struct IndexLiveness {
     judge: LivenessJudge,
     /// 新版会话库的存活判定（生产固定为 `codebuddy_ide_session::member_liveness`；
     /// 单测可注入，避免用例去读真实 `~/.codebuddy` —— AGENTS.md 第 8 节）。
-    db_member: fn(&str) -> DbMemberLiveness,
+    /// 入参：会话 id、成员账号 uid（归属校验用）。
+    db_member: fn(&str, &str) -> DbMemberLiveness,
 }
 
 /// 按客户端与其数据根构造判定器；缺任一项（数据根 / 索引规格）返回 `None`。
@@ -133,7 +134,7 @@ impl IndexLiveness {
     #[cfg(test)]
     pub(super) fn with_db_member(
         mut self,
-        db_member: fn(&str) -> DbMemberLiveness,
+        db_member: fn(&str, &str) -> DbMemberLiveness,
     ) -> IndexLiveness {
         self.db_member = db_member;
         self
@@ -146,16 +147,20 @@ impl IndexLiveness {
     ///
     /// 每个账号的代表成员先查新版会话库（[`Self::member_db_liveness`]）：
     ///
-    /// - 新库证明「行还在」→ `Alive`，不再看索引（升级后的会话根本不在索引里）；
+    /// - 新库证明「行还在且归属该账号」→ `Alive`，不再看索引（升级后的会话根本不在索引里）；
+    /// - 新库证明「该成员名下已无此会话」（删除 / 归档 / 归属变化 / 库已接管却查无此行）
+    ///   → 直接判该成员失效，**不再回退旧索引**：旧目录树没有删除/归档状态，新版 IDE 也不再
+    ///   维护，回退会把已删除/归档的幽灵会话判活，关联组永远无法隐藏或清理；
     /// - 新库说「正文此刻读不出来」→ **判不了**：仍然问一次索引（索引可能另有证据），
     ///   但索引给 `Gone` 时**不得**降级成 `Gone`，必须落 `Unknown`；
-    /// - 新库查不到这一行 → 交回索引（旧格式会话就是这样）。
+    /// - 新库没有结论（缺库/缺表/该账号在新版库零行）→ 交回索引（旧格式会话就是这样）。
     pub(super) fn group(&mut self, group: &LinkGroup) -> GroupLiveness {
         let mut unknown: Option<(String, UnknownCause)> = None;
         for uid in group_uids(group) {
             let db_state = self.member_db_liveness(group, uid);
             match db_state {
                 DbMemberLiveness::Alive => return GroupLiveness::Alive,
+                DbMemberLiveness::Gone => continue,
                 DbMemberLiveness::Uncertain => {
                     unknown.get_or_insert_with(|| {
                         (uid.to_string(), UnknownCause::DbContentUnconfirmed)
@@ -184,7 +189,7 @@ impl IndexLiveness {
     /// 该账号的代表成员在新版会话库里是否**确认存活**。
     fn member_db_liveness(&self, group: &LinkGroup, uid: &str) -> DbMemberLiveness {
         session_link::representative_member(group, uid)
-            .map(|member| (self.db_member)(&member.session_id))
+            .map(|member| (self.db_member)(&member.session_id, uid))
             .unwrap_or(DbMemberLiveness::Absent)
     }
 }

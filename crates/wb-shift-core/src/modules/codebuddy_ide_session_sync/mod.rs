@@ -80,4 +80,5 @@ mod tests {
 
     include!("tests/sync.rs");
     include!("tests/db_sync.rs");
+    include!("tests/preview.rs");
 }

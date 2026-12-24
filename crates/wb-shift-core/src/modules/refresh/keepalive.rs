@@ -552,6 +552,15 @@ pub(super) async fn run_keepalive_cycle_at(
                 report.record(&adopted, number, Conclusion::Processed("live_adopted"));
                 continue;
             }
+            // CodeBuddy IDE（CN / 国际版）的 state.vscdb 对账：桌面端 live 未接管时，
+            // 读 IDE 当前 secret，客户端已轮换到新一代就回填账号库，避免隔天拿死票被刷成 revoked。
+            if let Some(adopted) = super::try_adopt_from_ide_only(&account).await {
+                if track_state {
+                    next_retries.remove(&adopted);
+                }
+                report.record(&adopted, number, Conclusion::Processed("ide_adopted"));
+                continue;
+            }
         }
         // 重试表里的账号**到点才**绕过「到期 / 分片」判据；`retryAt` 未到时不重试，
         // 但账号若本来就到期了，仍按正常判据进本轮（不会被重试表锁住）。

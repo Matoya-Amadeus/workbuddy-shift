@@ -47,6 +47,8 @@ pub const REFRESH_GATE_EVENTS_MAX_LINES: usize = 500;
 const STORE_LOCK_FILE_NAME: &str = "credential-owner.lock";
 const GATE_EVENTS_LOCK_FILE_NAME: &str = "refresh-gate-events.lock";
 const SCHEMA_VERSION: u64 = 1;
+/// `credential-owner.json` 的 v2 schema：每账号按持有者分槽（shift / workbuddy / codebuddy_ide）。
+const OWNER_SCHEMA_VERSION: u64 = 2;
 
 static STORE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static GATE_EVENTS_WRITE_LOCK: Mutex<()> = Mutex::new(());
@@ -201,10 +203,275 @@ impl OwnerState {
     }
 }
 
-/// 单账号 owner 记录。fingerprint 是 sha256(refresh_token 明文) 的前 16 位小写 hex；
-/// 无明文 RT（加密信封 / 缺失）时为空串。只允许这 16 位前缀出现在诊断 / 日志。
+/// 持有凭据的官方客户端类别（仅 `owner == OfficialClient` 时有语义）。
+///
+/// `official_client` 挡刷新的语义对「WorkBuddy 桌面端」与「CodeBuddy IDE」都成立，但两者的
+/// 展示文案与恢复路径完全不同（安全交接只认 WorkBuddy 桌面认证文件）。本字段把「谁持有」
+/// 显式记下来：缺省（旧数据/旧记录）按 WorkBuddy 桌面端处理，不参与 RT 闸门判定。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerHolder {
+    /// WorkBuddy 桌面端（`workbuddy-desktop*.info` 认证文件）。
+    WorkBuddy,
+    /// CodeBuddy CN / 国际版 IDE（`state.vscdb` secret + 登录态快照）。
+    CodeBuddyIde,
+}
+
+impl OwnerHolder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkBuddy => "workbuddy",
+            Self::CodeBuddyIde => "codebuddy_ide",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "workbuddy" => Some(Self::WorkBuddy),
+            "codebuddy_ide" => Some(Self::CodeBuddyIde),
+            _ => None,
+        }
+    }
+}
+
+/// 单个持有者槽的状态。与旧账号级 `OwnerState` 的区别：多了 `Absent`（该槽没有授权），
+/// 不再用一个状态代表整个账号。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotState {
+    /// 该槽没有持有任何授权（未登录 / 已释放 / family 已转移给别的槽）。
+    Absent,
+    /// 仅 `shift` 槽：本机持有该 family，可刷新（fingerprint 必须匹配账号库 token）。
+    Shift,
+    /// 客户端槽：客户端自己持有该账号的授权（live 或可用快照）。
+    OfficialClient,
+    /// 客户端槽：交接未验证（写回失败 / 信封 live 拿不到明文）。
+    HandoffPending,
+    /// 该槽的凭据已被上游吊销（12153）；只有该槽 OAuth 重登能清。
+    Revoked,
+    /// 该槽上次刷新结果未知（防重放，阻断）。
+    ResponseUnknown,
+    /// 未知 / 导入未确认（fail closed）。
+    Unknown,
+}
+
+impl SlotState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Shift => "shift",
+            Self::OfficialClient => "official_client",
+            Self::HandoffPending => "handoff_pending",
+            Self::Revoked => "revoked",
+            Self::ResponseUnknown => "response_unknown",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim() {
+            "absent" => Some(Self::Absent),
+            "shift" => Some(Self::Shift),
+            "official_client" => Some(Self::OfficialClient),
+            "handoff_pending" => Some(Self::HandoffPending),
+            "revoked" => Some(Self::Revoked),
+            "response_unknown" => Some(Self::ResponseUnknown),
+            "unknown" => Some(Self::Unknown),
+            _ => None,
+        }
+    }
+
+    /// 映射到旧版账号级 owner（只用于兼容镜像 / 旧读者）。
+    pub fn legacy_owner(self) -> OwnerState {
+        match self {
+            Self::Shift => OwnerState::Shift,
+            Self::OfficialClient => OwnerState::OfficialClient,
+            Self::HandoffPending => OwnerState::HandoffPending,
+            Self::Revoked => OwnerState::Revoked,
+            Self::ResponseUnknown => OwnerState::ResponseUnknown,
+            Self::Unknown | Self::Absent => OwnerState::Unknown,
+        }
+    }
+}
+
+/// 单个持有者槽的记录：自己的状态 / 代次 / 指纹，互不覆盖。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotRecord {
+    pub state: SlotState,
+    pub generation: u64,
+    pub fingerprint: String,
+    pub rt_jti_prefix: String,
+    pub updated_at: i64,
+    pub updated_by: String,
+    pub reason: String,
+}
+
+impl SlotRecord {
+    pub fn absent() -> Self {
+        Self {
+            state: SlotState::Absent,
+            generation: 0,
+            fingerprint: String::new(),
+            rt_jti_prefix: String::new(),
+            updated_at: 0,
+            updated_by: String::new(),
+            reason: String::new(),
+        }
+    }
+
+    pub fn is_absent(&self) -> bool {
+        self.state == SlotState::Absent
+    }
+}
+
+/// 账号的三槽：Shift 自有（可刷新）与两个官方客户端各自持有的独立授权。
+///
+/// 不变量：一个 token family 只属于一个槽。客户端槽的授权只保存在该客户端自己的
+/// live/快照里；`shift` 槽的授权保存在账号库 token 里（Shift 刷新它）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountSlots {
+    pub shift: SlotRecord,
+    pub workbuddy: SlotRecord,
+    pub codebuddy_ide: SlotRecord,
+}
+
+/// 由槽派生的 v1 账号级兼容镜像（旧读者 / 旧前端字段，不参与新判定）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LegacyMirror {
+    pub owner: OwnerState,
+    pub holder: Option<OwnerHolder>,
+    pub generation: u64,
+    pub fingerprint: String,
+    pub updated_at: i64,
+    pub updated_by: String,
+    pub reason: String,
+    pub rt_jti_prefix: String,
+}
+
+impl AccountSlots {
+    pub fn empty() -> Self {
+        Self {
+            shift: SlotRecord::absent(),
+            workbuddy: SlotRecord::absent(),
+            codebuddy_ide: SlotRecord::absent(),
+        }
+    }
+
+    pub fn get(&self, holder: OwnerHolder) -> &SlotRecord {
+        match holder {
+            OwnerHolder::WorkBuddy => &self.workbuddy,
+            OwnerHolder::CodeBuddyIde => &self.codebuddy_ide,
+        }
+    }
+
+    pub fn get_mut(&mut self, holder: OwnerHolder) -> &mut SlotRecord {
+        match holder {
+            OwnerHolder::WorkBuddy => &mut self.workbuddy,
+            OwnerHolder::CodeBuddyIde => &mut self.codebuddy_ide,
+        }
+    }
+
+    /// v1 旧记录 → 分槽：`shift` / `revoked` / `response_unknown` / `unknown` 落 shift 槽；
+    /// `official_client` / `handoff_pending` 落 `holder` 客户端槽（缺省按 WorkBuddy）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_legacy(
+        owner: OwnerState,
+        holder: Option<OwnerHolder>,
+        generation: u64,
+        fingerprint: &str,
+        rt_jti_prefix: &str,
+        updated_at: i64,
+        updated_by: &str,
+        reason: &str,
+    ) -> Self {
+        let mut slots = Self::empty();
+        let state = match owner {
+            OwnerState::Shift => SlotState::Shift,
+            OwnerState::OfficialClient => SlotState::OfficialClient,
+            OwnerState::HandoffPending => SlotState::HandoffPending,
+            OwnerState::Revoked => SlotState::Revoked,
+            OwnerState::ResponseUnknown => SlotState::ResponseUnknown,
+            OwnerState::Unknown => SlotState::Unknown,
+        };
+        let slot = SlotRecord {
+            state,
+            generation,
+            fingerprint: fingerprint.to_string(),
+            rt_jti_prefix: rt_jti_prefix.to_string(),
+            updated_at,
+            updated_by: updated_by.to_string(),
+            reason: reason.to_string(),
+        };
+        match owner {
+            OwnerState::Shift
+            | OwnerState::Revoked
+            | OwnerState::ResponseUnknown
+            | OwnerState::Unknown => slots.shift = slot,
+            OwnerState::OfficialClient | OwnerState::HandoffPending => {
+                *slots.get_mut(holder.unwrap_or(OwnerHolder::WorkBuddy)) = slot;
+            }
+        }
+        slots
+    }
+
+    /// 派生 v1 兼容镜像：取最近更新的非空槽（并列按 `shift → workbuddy → codebuddy_ide`）；
+    /// 若存在已确认状态的槽（非 `unknown`），优先在它们之间取，避免新记录的默认 unknown
+    /// 盖住刚写入的客户端状态；全空 → `unknown`。
+    pub fn legacy_mirror(&self) -> LegacyMirror {
+        let from_slot = |holder: Option<OwnerHolder>, slot: &SlotRecord| LegacyMirror {
+            owner: slot.state.legacy_owner(),
+            holder,
+            generation: slot.generation,
+            fingerprint: slot.fingerprint.clone(),
+            updated_at: slot.updated_at,
+            updated_by: slot.updated_by.clone(),
+            reason: slot.reason.clone(),
+            rt_jti_prefix: slot.rt_jti_prefix.clone(),
+        };
+        let candidates = [
+            (None, &self.shift),
+            (Some(OwnerHolder::WorkBuddy), &self.workbuddy),
+            (Some(OwnerHolder::CodeBuddyIde), &self.codebuddy_ide),
+        ];
+        let pick =
+            |filter: &dyn Fn(SlotState) -> bool| -> Option<(Option<OwnerHolder>, &SlotRecord)> {
+                let mut chosen: Option<(Option<OwnerHolder>, &SlotRecord)> = None;
+                for (holder, slot) in candidates {
+                    if slot.state == SlotState::Absent || !filter(slot.state) {
+                        continue;
+                    }
+                    let replace = match chosen {
+                        None => true,
+                        Some((_, current)) => slot.updated_at > current.updated_at,
+                    };
+                    if replace {
+                        chosen = Some((holder, slot));
+                    }
+                }
+                chosen
+            };
+        let chosen = pick(&|state| state != SlotState::Unknown).or_else(|| pick(&|_| true));
+        match chosen {
+            Some((holder, slot)) => from_slot(holder, slot),
+            None => LegacyMirror {
+                owner: OwnerState::Unknown,
+                holder: None,
+                generation: 0,
+                fingerprint: String::new(),
+                updated_at: 0,
+                updated_by: String::new(),
+                reason: String::new(),
+                rt_jti_prefix: String::new(),
+            },
+        }
+    }
+}
+
+/// 单账号 owner 记录（v2 起以 `slots` 为唯一真相；顶层字段是 v1 兼容镜像）。
+///
+/// fingerprint 是 sha256(refresh_token 明文) 的前 16 位小写 hex；无明文 RT（加密信封 /
+/// 缺失）时为空串。只允许这 16 位前缀出现在诊断 / 日志。
 #[derive(Debug, Clone)]
 pub struct OwnerRecord {
+    /// v1 兼容镜像（由 `slots` 派生；新代码只读写 `slots`）。
     pub owner: OwnerState,
     pub generation: u64,
     pub fingerprint: String,
@@ -213,6 +480,52 @@ pub struct OwnerRecord {
     pub reason: String,
     /// RT jti 前 8 位（仅诊断，不进任何远端请求）。
     pub rt_jti_prefix: String,
+    /// 持有凭据的官方客户端类别；`None` = 未记录（旧数据按 WorkBuddy 桌面端处理）。
+    pub holder: Option<OwnerHolder>,
+    /// 唯一真相：每持有者一槽。
+    pub slots: AccountSlots,
+}
+
+impl OwnerRecord {
+    /// 从槽构造记录并把 v1 兼容镜像同步派生出来。
+    pub fn from_slots(slots: AccountSlots) -> Self {
+        let mirror = slots.legacy_mirror();
+        Self {
+            owner: mirror.owner,
+            generation: mirror.generation,
+            fingerprint: mirror.fingerprint,
+            updated_at: mirror.updated_at,
+            updated_by: mirror.updated_by,
+            reason: mirror.reason,
+            rt_jti_prefix: mirror.rt_jti_prefix,
+            holder: mirror.holder,
+            slots,
+        }
+    }
+
+    /// 旧 v1 字段 → 分槽记录（惰性迁移 / 测试夹具用）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_legacy_fields(
+        owner: OwnerState,
+        holder: Option<OwnerHolder>,
+        generation: u64,
+        fingerprint: &str,
+        rt_jti_prefix: &str,
+        updated_at: i64,
+        updated_by: &str,
+        reason: &str,
+    ) -> Self {
+        Self::from_slots(AccountSlots::from_legacy(
+            owner,
+            holder,
+            generation,
+            fingerprint,
+            rt_jti_prefix,
+            updated_at,
+            updated_by,
+            reason,
+        ))
+    }
 }
 
 /// owner 文件的三态读取结果。
@@ -449,6 +762,29 @@ pub(crate) fn migrate_legacy_inflight(root: &Path) {
 // 原子读改写（跨进程文件锁 + 进程内串行）
 // ---------------------------------------------------------------------------
 
+/// 首次把 v1 owner 文件改写成 v2 前留一份原文件备份（`credential-owner.json.bak-v1`）。
+/// 备份目录不可写/不存在时静默跳过（诊断便利不阻断正常写入）。
+fn backup_owner_v1_once(root: &Path) {
+    let path = root.join(CREDENTIAL_OWNER_FILE_NAME);
+    let backup = root.join(format!("{CREDENTIAL_OWNER_FILE_NAME}.bak-v1"));
+    if backup.exists() {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&text) else {
+        return;
+    };
+    let has_slots = value
+        .get("accounts")
+        .and_then(Value::as_object)
+        .is_some_and(|accounts| accounts.values().any(|entry| entry.get("slots").is_some()));
+    if value.get("schemaVersion").and_then(Value::as_u64) == Some(1) && !has_slots {
+        let _ = fs::write(&backup, text);
+    }
+}
+
 /// 打开（必要时创建）跨进程锁文件并加锁；File 的 Drop 释放锁。
 fn acquire_store_lock(root: &Path) -> io::Result<File> {
     let dir = root.join("locks");
@@ -485,6 +821,7 @@ where
     };
     mutator(&mut accounts);
     let text = serialize_owner_file(&accounts)?;
+    backup_owner_v1_once(&root);
     let result = atomic_write(&root.join(CREDENTIAL_OWNER_FILE_NAME), &text);
     drop(lock);
     result
@@ -509,6 +846,7 @@ where
     };
     mutator(&mut accounts);
     let text = serialize_owner_file(&accounts)?;
+    backup_owner_v1_once(&root);
     let result = atomic_write(&root.join(CREDENTIAL_OWNER_FILE_NAME), &text);
     drop(lock);
     result
@@ -695,58 +1033,125 @@ fn parse_owner_file(value: &Value) -> Option<OwnerFileState> {
     let accounts = value.get("accounts")?.as_object()?;
     let mut map = BTreeMap::new();
     for (identity, raw) in accounts {
-        let owner_raw = raw.get("owner")?.as_str()?;
-        // 未知 owner 字面量按 Unavailable 处理（宁可 fail closed，不猜 owner）。
-        let owner = OwnerState::parse(owner_raw)?;
-        map.insert(
-            identity.clone(),
-            OwnerRecord {
-                owner,
-                generation: raw.get("generation").and_then(Value::as_u64).unwrap_or(0),
-                fingerprint: raw
-                    .get("fingerprint")
+        let slots = match raw.get("slots") {
+            Some(slots_value) => parse_account_slots(slots_value)?,
+            None => {
+                // v1 旧记录：按 legacy 字段映射到槽（读时惰性迁移，零写盘）。
+                let owner_raw = raw.get("owner")?.as_str()?;
+                let owner = OwnerState::parse(owner_raw)?;
+                let holder = raw
+                    .get("holder")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                updated_at: raw.get("updatedAt").and_then(Value::as_i64).unwrap_or(0),
-                updated_by: raw
-                    .get("updatedBy")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                reason: raw
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                rt_jti_prefix: raw
-                    .get("rtJtiPrefix")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-            },
-        );
+                    .and_then(OwnerHolder::parse);
+                AccountSlots::from_legacy(
+                    owner,
+                    holder,
+                    raw.get("generation").and_then(Value::as_u64).unwrap_or(0),
+                    raw.get("fingerprint")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    raw.get("rtJtiPrefix")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    raw.get("updatedAt").and_then(Value::as_i64).unwrap_or(0),
+                    raw.get("updatedBy")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                    raw.get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                )
+            }
+        };
+        // 顶层字段一律以槽派生（ignore 文件里可能不一致的旧镜像，防手改/旧版本污染）。
+        map.insert(identity.clone(), OwnerRecord::from_slots(slots));
     }
     Some(OwnerFileState::Loaded(map))
+}
+
+fn parse_account_slots(value: &Value) -> Option<AccountSlots> {
+    let map = value.as_object()?;
+    Some(AccountSlots {
+        shift: parse_slot_record(map.get("shift"))?,
+        workbuddy: parse_slot_record(map.get("workbuddy"))?,
+        codebuddy_ide: parse_slot_record(map.get("codebuddy_ide"))?,
+    })
+}
+
+fn parse_slot_record(value: Option<&Value>) -> Option<SlotRecord> {
+    let Some(raw) = value else {
+        // 缺键按 absent（同槽空）；slot 存在但结构非法 → 整个文件 Unavailable（fail closed）。
+        return Some(SlotRecord::absent());
+    };
+    if raw.is_null() {
+        return Some(SlotRecord::absent());
+    }
+    let state = SlotState::parse(raw.get("state")?.as_str()?)?;
+    Some(SlotRecord {
+        state,
+        generation: raw.get("generation").and_then(Value::as_u64).unwrap_or(0),
+        fingerprint: raw
+            .get("fingerprint")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        rt_jti_prefix: raw
+            .get("rtJtiPrefix")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        updated_at: raw.get("updatedAt").and_then(Value::as_i64).unwrap_or(0),
+        updated_by: raw
+            .get("updatedBy")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        reason: raw
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+    })
+}
+
+fn serialize_slot(slot: &SlotRecord) -> Value {
+    json!({
+        "state": slot.state.as_str(),
+        "generation": slot.generation,
+        "fingerprint": slot.fingerprint,
+        "rtJtiPrefix": slot.rt_jti_prefix,
+        "updatedAt": slot.updated_at,
+        "updatedBy": slot.updated_by,
+        "reason": slot.reason,
+    })
 }
 
 fn serialize_owner_file(accounts: &BTreeMap<String, OwnerRecord>) -> io::Result<String> {
     let mut map = serde_json::Map::new();
     for (identity, record) in accounts {
-        map.insert(
-            identity.clone(),
-            json!({
-                "owner": record.owner.as_str(),
-                "generation": record.generation,
-                "fingerprint": record.fingerprint,
-                "updatedAt": record.updated_at,
-                "updatedBy": record.updated_by,
-                "reason": record.reason,
-                "rtJtiPrefix": record.rt_jti_prefix,
-            }),
-        );
+        let mirror = record.slots.legacy_mirror();
+        let mut entry = json!({
+            // v2 唯一真相：按持有者分槽。
+            "slots": {
+                "shift": serialize_slot(&record.slots.shift),
+                "workbuddy": serialize_slot(&record.slots.workbuddy),
+                "codebuddy_ide": serialize_slot(&record.slots.codebuddy_ide),
+            },
+            // v1 兼容镜像（旧读者/旧前端只认这些键；v2 读取器只读 `slots`）。
+            "owner": mirror.owner.as_str(),
+            "generation": mirror.generation,
+            "fingerprint": mirror.fingerprint,
+            "updatedAt": mirror.updated_at,
+            "updatedBy": mirror.updated_by,
+            "reason": mirror.reason,
+            "rtJtiPrefix": mirror.rt_jti_prefix,
+        });
+        if let Some(holder) = mirror.holder {
+            entry["holder"] = json!(holder.as_str());
+        }
+        map.insert(identity.clone(), entry);
     }
-    let payload = json!({"schemaVersion": SCHEMA_VERSION, "accounts": Value::Object(map)});
+    let payload = json!({"schemaVersion": OWNER_SCHEMA_VERSION, "accounts": Value::Object(map)});
     serde_json::to_string_pretty(&payload)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }

@@ -17,8 +17,8 @@
     "test": "vitest run",
     "preview": "vite preview",
     "tauri": "tauri",
-    "build:app": "TAURI_SIGNING_PRIVATE_KEY=\"$(cat \"$HOME/.workbuddy-shift/workbuddy-shift-updater.key\")\" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=workbuddy-shift-dev pnpm run tauri build --debug --bundles app; sh scripts/fix-app.sh",
-    "build:app:release": "TAURI_SIGNING_PRIVATE_KEY=\"$(cat \"$HOME/.workbuddy-shift/workbuddy-shift-updater.key\")\" TAURI_SIGNING_PRIVATE_KEY_PASSWORD=workbuddy-shift-dev pnpm run tauri build --bundles app; sh scripts/fix-app.sh"
+    "build:app": "sh scripts/build-app.sh debug",
+    "build:app:release": "sh scripts/build-app.sh release"
   },
   "packageManager": "pnpm@12.21.0",
   "engines": {

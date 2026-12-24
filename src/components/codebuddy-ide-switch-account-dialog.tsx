@@ -1,5 +1,5 @@
 import { ClientSwitchAccountDialog } from "@/components/client-switch-account-dialog";
-import type { AccountMeta, CodeBuddyCnIdeStatus, WbVariant } from "@/lib/types";
+import type { AccountMeta, CodeBuddyCnIdeStatus, RenewalOwnershipReader, WbVariant } from "@/lib/types";
 
 interface Props {
   open: boolean;
@@ -15,6 +15,8 @@ interface Props {
   variant: WbVariant;
   /** CodeBuddy IDE 状态（用于渲染空态与运行中提示）。 */
   ideStatus?: CodeBuddyCnIdeStatus | null;
+  /** 续期所有权快照读取器：打开弹窗即预检「能否切到目标账号」。 */
+  renewal?: RenewalOwnershipReader;
   /** 切换完成后刷新列表 */
   onDone?: () => void;
 }
@@ -27,7 +29,15 @@ interface Props {
  * - 切换固定走「关闭并重开 IDE」（`restart = true`），不提供自动关闭开关；
  * - 复制默认沿用会话 id，仅目标已有同 id 时改用新 id（后端决定，前端只提交引用）。
  */
-export function CodebuddyIdeSwitchAccountDialog({ open, onOpenChange, account, variant, ideStatus, onDone }: Props) {
+export function CodebuddyIdeSwitchAccountDialog({
+  open,
+  onOpenChange,
+  account,
+  variant,
+  ideStatus,
+  renewal,
+  onDone,
+}: Props) {
   return (
     <ClientSwitchAccountDialog
       client="codebuddy-ide"
@@ -36,6 +46,7 @@ export function CodebuddyIdeSwitchAccountDialog({ open, onOpenChange, account, v
       account={account}
       status={ideStatus}
       variant={variant}
+      renewal={renewal}
       onDone={onDone}
     />
   );

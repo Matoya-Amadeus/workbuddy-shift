@@ -27,19 +27,24 @@ mod tests;
 pub use gate::{
     adopt_from_client, adopt_live_credentials, begin_inflight_attempt, check_rt_request_readonly,
     claim_back_for_switch, claim_back_ownership, claim_shift_handoff, clear_inflight_attempt,
-    commit_refresh_success, credential_fingerprint_of, finish_inflight_attempt, forget_account,
-    gate_block_user_message, gate_rt_request, load_renewal_role_with_defaults,
-    note_handoff_snapshot, note_import, note_import_local, note_live_rotated, note_oauth_relogin,
-    note_switch_intent, note_switch_outcome, owner_state_lookup, record_refresh_response_unknown,
-    record_refresh_revoked, renewal_ownership_snapshot, save_renewal_role, switch_precondition,
-    switch_precondition_with_handoff, OwnerLookup, RtBlock, RtGateDecision,
+    commit_refresh_success, credential_fingerprint_of, desktop_switch_plan,
+    desktop_switch_precheck, finish_inflight_attempt, forget_account, gate_block_user_message,
+    gate_rt_request, ide_switch_plan, load_renewal_role_with_defaults, note_handoff_snapshot,
+    note_ide_relogin_synced, note_import, note_import_local, note_live_rotated, note_oauth_relogin,
+    note_oauth_relogin_replacing, note_shift_family_transferred, note_switch_intent,
+    note_switch_outcome, owner_holder_lookup, owner_state_lookup, record_refresh_response_unknown,
+    record_refresh_revoked, renewal_ownership_snapshot, save_renewal_role, shift_slot_active,
+    shift_slot_lookup, shift_slot_lookup_in, slot_lookup, slot_lookup_in, switch_precondition,
+    switch_precondition_with_handoff, ClientSwitchPath, OwnerLookup, RtBlock, RtGateDecision,
+    SlotLookup,
 };
 pub use store::{
     account_key, account_row, inflight_marker_count, read_inflight_marker, read_owner_file,
     read_renewal_role, resolve_account, rt_jti_prefix, update_owner_file, write_renewal_role,
-    BeginInflightError, GateEvent, InflightMarker, InflightMarkerState, OwnerFileState,
-    OwnerRecord, OwnerState, RenewalRole, RoleSnapshot, CREDENTIAL_OWNER_FILE_NAME,
-    REFRESH_GATE_EVENTS_FILE_NAME, REFRESH_GATE_EVENTS_MAX_LINES, RENEWAL_ROLE_FILE_NAME,
+    AccountSlots, BeginInflightError, GateEvent, InflightMarker, InflightMarkerState, LegacyMirror,
+    OwnerFileState, OwnerHolder, OwnerRecord, OwnerState, RenewalRole, RoleSnapshot, SlotRecord,
+    SlotState, CREDENTIAL_OWNER_FILE_NAME, REFRESH_GATE_EVENTS_FILE_NAME,
+    REFRESH_GATE_EVENTS_MAX_LINES, RENEWAL_ROLE_FILE_NAME,
 };
 
 #[cfg(test)]

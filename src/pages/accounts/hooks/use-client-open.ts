@@ -91,8 +91,11 @@ interface UseClientOpenOptions {
 export interface ClientOpenActions {
   /** 正在打开 / 聚焦的图标集合；每个图标只按自己是否在集合里决定 disabled。 */
   openingKinds: OpeningKinds;
-  /** 点击已安装的客户端：运行中聚焦、未运行启动、CLI 新开终端。 */
-  onOpenClient: (kind: OpenClientKind) => Promise<void>;
+  /**
+   * 点击已安装的客户端：运行中聚焦、未运行启动、CLI 新开终端。
+   * 返回是否真的打开了（未安装 / 演示模式 / 打开失败 / 正在打开为 false）。
+   */
+  onOpenClient: (kind: OpenClientKind) => Promise<boolean>;
   /** 点击未安装的客户端：只重新探测，不启动。 */
   onRefreshClient: (kind: OpenClientKind) => Promise<void>;
 }
@@ -167,18 +170,20 @@ export function useClientOpen({
 
   /** 打开 / 聚焦客户端：运行中聚焦、未运行启动、CLI 新开终端；未安装转去重新探测。 */
   const onOpenClient = useCallback(
-    async (kind: OpenClientKind): Promise<void> => {
+    async (kind: OpenClientKind): Promise<boolean> => {
       if (api.isDemoMode()) {
         toast.info(DEMO_UNAVAILABLE_MESSAGE);
-        return;
+        return false;
       }
       if (!clientInstalled(kind)) {
         await onRefreshClient(kind);
-        return;
+        return false;
       }
-      if (!begin(kind)) return;
+      if (!begin(kind)) return false;
+      let opened = false;
       try {
         const result = await api.openClient(kind, kind === "codebuddy-cli" ? null : variant);
+        opened = true;
         const label = clientLabel(kind, variant);
         if (result.action === "focused") {
           toast.success(`已切换到 ${label} 前台`);
@@ -205,6 +210,7 @@ export function useClientOpen({
       } finally {
         end(kind);
       }
+      return opened;
     },
     [begin, end, navigate, onRefreshClient, refreshClientForKind, variant],
   );

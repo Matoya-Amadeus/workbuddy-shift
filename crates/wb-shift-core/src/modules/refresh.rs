@@ -1749,9 +1749,10 @@ pub(crate) async fn try_adopt_live_only(account: &Value) -> Option<Value> {
         // 切号留下的 handoff_pending：切走时 live 还是它，现在客户端已经换成别人，
         // 交接对象不存在了，把所有权收回本机，否则该账号永远不可续期（切一次死一个）。
         // 收不回来（指纹对不上等）就维持阻断，交给手工交接 / OAuth。
-        if credential_owner::owner_state_lookup(account)
-            == credential_owner::OwnerLookup::State(credential_owner::OwnerState::HandoffPending)
-        {
+        if matches!(
+            credential_owner::slot_lookup(account, credential_owner::OwnerHolder::WorkBuddy),
+            credential_owner::SlotLookup::State(credential_owner::SlotState::HandoffPending)
+        ) {
             let _ = credential_owner::claim_back_ownership(account);
         }
         return None;
@@ -1765,10 +1766,12 @@ pub(crate) async fn try_adopt_live_only(account: &Value) -> Option<Value> {
     let lock = auth_file::try_acquire_credential_write_lock().ok()?;
     let stored =
         crate::modules::account::find_account(&identity).unwrap_or_else(|| account.clone());
+    let shift_active = credential_owner::shift_slot_active(&stored);
     let Some(mut next) = adopt_plaintext_live_credentials(&stored) else {
         drop(lock);
         // 信封：拿不到明文，但「live 更新」已经证明这一代被客户端轮换过。
-        let _ = credential_owner::note_live_rotated(&stored);
+        let _ =
+            credential_owner::note_live_rotated(&stored, credential_owner::OwnerHolder::WorkBuddy);
         return None;
     };
     if next.get("refresh_token") == stored.get("refresh_token") {
@@ -1780,8 +1783,73 @@ pub(crate) async fn try_adopt_live_only(account: &Value) -> Option<Value> {
         return None;
     }
     drop(lock);
-    // 这一代来自客户端：登记成 official_client（本工具持有同一代副本、不主动刷新）。
-    let _ = credential_owner::adopt_from_client(&next);
+    if shift_active {
+        // 账号库 token 原本是 Shift 自己的 family（shift 槽持有），WorkBuddy 已把它
+        // 轮换/接管：这份 family 从 shift 槽转给 workbuddy 槽（Shift 之后不再刷它）。
+        let _ = credential_owner::note_shift_family_transferred(
+            &next,
+            credential_owner::OwnerHolder::WorkBuddy,
+        );
+    } else {
+        // 这一代来自客户端：登记 workbuddy 槽为 official_client（不主动刷新）。
+        let _ = credential_owner::adopt_from_client(&next);
+    }
+    next[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_ADOPTED);
+    credential_events::record_for_account(&next, ACTION_ADOPTED, REASON_OK);
+    Some(next)
+}
+
+/// CodeBuddy IDE 的零请求 live 对账：读 IDE `state.vscdb` 当前 secret，若证明客户端已轮换到
+/// 同 uid 的新一代（且桌面端 live 不在用该账号），就回填账号库并标 `official_client`。
+///
+/// 与 [`try_adopt_live_only`] 的区别：那个读 WorkBuddy 桌面端 `auth_file`，这里读 CodeBuddy
+/// IDE 的 `state.vscdb`——两套登录态文件互不考虑，IDE 自行轮换后账号库永远追不上，隔天
+/// 只能重登。判定逻辑收敛在 `vscode_cn_inject::handoff::ide_adopt_decision` 纯函数里。
+///
+/// 分槽模型：桌面端与 IDE 的 live 各自对应自己的客户端槽，不再「桌面端 live 同账号就跳过
+/// IDE」；`shift` 槽持有账号库 family 时，IDE 的更新把它转给 ide 槽（Shift 不再刷同一族）。
+/// 全程 0 HTTP、不写 IDE。
+pub(crate) async fn try_adopt_from_ide_only(account: &Value) -> Option<Value> {
+    use crate::modules::vscode_cn_inject::handoff::ide_adopt_decision;
+    use crate::modules::vscode_cn_inject::{read_codebuddy_ide_secret, CodeBuddyIdeFlavor};
+
+    let variant = crate::modules::account::variant_of(account);
+    let flavor = match variant {
+        WbVariant::Cn => CodeBuddyIdeFlavor::Cn,
+        WbVariant::Ai => CodeBuddyIdeFlavor::Intl,
+    };
+    let secret = read_codebuddy_ide_secret(flavor, None).ok().flatten()?;
+    let identity = account_identity(account)?;
+    let _account_lock = account_refresh_mutex(&identity).await.lock_owned().await;
+    let lock = auth_file::try_acquire_credential_write_lock().ok()?;
+    let stored =
+        crate::modules::account::find_account(&identity).unwrap_or_else(|| account.clone());
+    let Some(mut next) = ide_adopt_decision(&stored, &secret) else {
+        drop(lock);
+        return None;
+    };
+    let shift_active = credential_owner::shift_slot_active(&stored);
+    if persist_account_bounded(&next).await.is_err() {
+        drop(lock);
+        return None;
+    }
+    drop(lock);
+    if shift_active {
+        // 账号库 token 原本是 Shift 自己的 family：IDE 已轮换/接管 → 转给 ide 槽。
+        let _ = credential_owner::note_shift_family_transferred(
+            &next,
+            credential_owner::OwnerHolder::CodeBuddyIde,
+        );
+    } else {
+        // 只更新 ide 槽（workbuddy 槽与 shift 槽互不影响）。
+        let _ =
+            credential_owner::note_live_rotated(&next, credential_owner::OwnerHolder::CodeBuddyIde);
+    }
+    crate::modules::error_log::record(
+        "adopt_from_ide",
+        "keepalive",
+        &format!("flavor={} accountId={identity}", flavor.product_label()),
+    );
     next[REFRESH_OUTCOME_FIELD] = json!(REFRESH_OUTCOME_ADOPTED);
     credential_events::record_for_account(&next, ACTION_ADOPTED, REASON_OK);
     Some(next)
@@ -3044,7 +3112,10 @@ async fn refresh_account_token_inner(
             drop(lock);
             credential_owner::finish_inflight_attempt(&account, &attempt_id);
             if rotated {
-                if let Err(reason) = credential_owner::note_live_rotated(&account) {
+                if let Err(reason) = credential_owner::note_live_rotated(
+                    &account,
+                    credential_owner::OwnerHolder::WorkBuddy,
+                ) {
                     eprintln!("[refresh] live 已轮换但所有权改判失败：{reason}");
                 }
             }
@@ -3062,7 +3133,10 @@ async fn refresh_account_token_inner(
             drop(lock);
             credential_owner::finish_inflight_attempt(&account, &attempt_id);
             if rotated {
-                if let Err(reason) = credential_owner::note_live_rotated(&account) {
+                if let Err(reason) = credential_owner::note_live_rotated(
+                    &account,
+                    credential_owner::OwnerHolder::WorkBuddy,
+                ) {
                     eprintln!("[refresh] live 已轮换但所有权改判失败：{reason}");
                 }
             }

@@ -19,8 +19,8 @@ use serde_json::{json, Value};
 use std::io;
 
 use super::store::{
-    self, BeginInflightError, InflightMarkerState, OwnerFileState, OwnerRecord, OwnerState,
-    RenewalRole, RoleSnapshot,
+    self, AccountSlots, BeginInflightError, InflightMarkerState, OwnerFileState, OwnerHolder,
+    OwnerRecord, OwnerState, RenewalRole, RoleSnapshot, SlotRecord, SlotState,
 };
 use crate::modules::config::now_ms;
 use crate::modules::refresh_audit::RefreshTrigger;
@@ -248,7 +248,7 @@ fn evaluate_gate(account: &Value, role: &RoleSnapshot, own_attempt: Option<&str>
     if let Some(evaluation) = reconcile_residual_inflight(&identity, account, own_attempt) {
         return evaluation;
     }
-    // 2. owner 状态判定。
+    // 2. 只看 `shift` 槽（客户端槽各自独立，不影响 Shift 自己的刷新判定）。
     let accounts = match store::read_owner_file() {
         OwnerFileState::Missing => {
             return blocked(RtBlock::MigrationRequired, "unknown", 0);
@@ -261,32 +261,60 @@ fn evaluate_gate(account: &Value, role: &RoleSnapshot, own_attempt: Option<&str>
     let Some(record) = accounts.get(&identity) else {
         return blocked(RtBlock::OwnerUnknown, "unknown", 0);
     };
-    let generation = record.generation;
-    match record.owner {
-        OwnerState::Revoked => blocked(RtBlock::Revoked, "revoked", generation),
-        OwnerState::ResponseUnknown => {
+    let slot = &record.slots.shift;
+    let generation = slot.generation;
+    match slot.state {
+        SlotState::Revoked => blocked(RtBlock::Revoked, "revoked", generation),
+        SlotState::ResponseUnknown => {
             blocked(RtBlock::ResponseUnknown, "response_unknown", generation)
         }
-        OwnerState::HandoffPending => {
+        SlotState::HandoffPending => {
             blocked(RtBlock::HandoffPending, "handoff_pending", generation)
         }
-        OwnerState::OfficialClient => {
+        // shift 槽没有可续期的 family：客户端槽有交接中 → HandoffPending；否则与原
+        // owner=official_client 同阻断（OfficialClientOwned）。
+        SlotState::OfficialClient => {
             blocked(RtBlock::OfficialClientOwned, "official_client", generation)
         }
-        OwnerState::Unknown => blocked(RtBlock::OwnerUnknown, "unknown", generation),
-        OwnerState::Shift => {
+        SlotState::Absent => {
+            if record.slots.workbuddy.state == SlotState::HandoffPending
+                || record.slots.codebuddy_ide.state == SlotState::HandoffPending
+            {
+                blocked(RtBlock::HandoffPending, "handoff_pending", generation)
+            } else {
+                blocked(RtBlock::OfficialClientOwned, "official_client", generation)
+            }
+        }
+        SlotState::Unknown => blocked(RtBlock::OwnerUnknown, "unknown", generation),
+        SlotState::Shift => {
             let fingerprint = store::fingerprint_of(account);
-            if fingerprint.is_empty() || record.fingerprint != fingerprint {
+            if fingerprint.is_empty() || slot.fingerprint != fingerprint {
                 return blocked(RtBlock::GenerationMismatch, "shift", generation);
             }
-            // 既有 account_active_in_client 检查（Q23），Manual 与自动同规则。
-            if crate::modules::refresh::account_active_in_client(account) {
+            // 既有 account_active_in_client 检查（Q23），Manual 与自动同规则：客户端 live 正
+            // 用同账号且可能是同一 family 时阻断，并把这份 family 转给 WorkBuddy 槽（等价旧
+            // 行为「改判客户端持有」）；WorkBuddy 槽已登记不同指纹（独立 family）则放行 Shift。
+            if crate::modules::refresh::account_active_in_client(account)
+                && workbuddy_live_may_conflict_with_shift(record)
+            {
                 let persisted = store::update_owner_file(|accounts| {
                     if let Some(record) = accounts.get_mut(&identity) {
-                        record.owner = OwnerState::OfficialClient;
-                        record.updated_at = now_ms();
-                        record.updated_by = "gate_transition".to_string();
-                        record.reason = "active_client".to_string();
+                        if record.slots.shift.state != SlotState::Shift {
+                            return;
+                        }
+                        let shift = record.slots.shift.clone();
+                        record.slots.shift = SlotRecord::absent();
+                        let wb = &mut record.slots.workbuddy;
+                        if wb.state != SlotState::Revoked {
+                            wb.state = SlotState::OfficialClient;
+                            if wb.fingerprint.is_empty() {
+                                wb.fingerprint = shift.fingerprint.clone();
+                            }
+                            wb.rt_jti_prefix = shift.rt_jti_prefix.clone();
+                            wb.updated_at = now_ms();
+                            wb.updated_by = "gate_transition".to_string();
+                            wb.reason = "active_client".to_string();
+                        }
                     }
                 });
                 if persisted.is_err() {
@@ -301,6 +329,15 @@ fn evaluate_gate(account: &Value, role: &RoleSnapshot, own_attempt: Option<&str>
             allowed(generation)
         }
     }
+}
+
+/// WorkBuddy live 同账号时是否可能与 `shift` 槽共用同一 family：WorkBuddy 槽未登记到
+/// 与 shift 不同的 fingerprint 时都按「可能同族」保守处理（阻断 Shift 刷新）。
+fn workbuddy_live_may_conflict_with_shift(record: &OwnerRecord) -> bool {
+    let wb = &record.slots.workbuddy;
+    !(matches!(wb.state, SlotState::OfficialClient)
+        && !wb.fingerprint.is_empty()
+        && wb.fingerprint != record.slots.shift.fingerprint)
 }
 
 /// 「进行中」窗口：marker 的 startedAt 距今 ≤ 5 分钟视为另一个刷新正在进行
@@ -444,19 +481,13 @@ pub fn clear_inflight_attempt(account: &Value) {
 // owner 状态迁移（refresh.rs 与宿主调用）
 // ---------------------------------------------------------------------------
 
-fn default_record(account: &Value, updated_at: i64) -> OwnerRecord {
-    OwnerRecord {
-        owner: OwnerState::Unknown,
-        generation: 0,
-        fingerprint: store::fingerprint_of(account),
-        updated_at,
-        updated_by: "gate_transition".to_string(),
-        reason: String::new(),
-        rt_jti_prefix: store::rt_jti_prefix(account),
-    }
+fn default_record(_account: &Value, _updated_at: i64) -> OwnerRecord {
+    // 新记录从三槽全空开始：写哪个槽就把哪个槽的状态写清楚，不预先塞一个 unknown
+    // shift 槽冒充「已确认」；读取侧对「没有记录」仍按 OwnerUnknown fail closed。
+    OwnerRecord::from_slots(AccountSlots::empty())
 }
 
-/// 刷新成功且**已持久化**：owner=shift、generation 单调 +1、fingerprint=新 RT。
+/// 刷新成功且**已持久化**：只更新 `shift` 槽（owner=shift、generation 单调 +1、新指纹）。
 pub fn commit_refresh_success(account: &Value, previous_generation: u64) -> Result<u64, String> {
     let identity = store::account_key(account)
         .ok_or_else(|| "账号缺少 id/uid，无法推进凭据代次".to_string())?;
@@ -468,28 +499,29 @@ pub fn commit_refresh_success(account: &Value, previous_generation: u64) -> Resu
         let record = accounts
             .entry(identity.clone())
             .or_insert_with(|| default_record(account, updated_at));
-        if record.owner == OwnerState::Revoked {
-            // 吊销粘性：只有 OAuth 重登能清除。
-            next_generation = record.generation;
+        let slot = &mut record.slots.shift;
+        if slot.state == SlotState::Revoked {
+            // 吊销粘性：只有 OAuth 重登能清除（仅 shift 槽；客户端槽各自独立）。
+            next_generation = slot.generation;
             return;
         }
         next_generation = previous_generation
             .saturating_add(1)
-            .max(record.generation.saturating_add(1))
+            .max(slot.generation.saturating_add(1))
             .max(1);
-        record.owner = OwnerState::Shift;
-        record.generation = next_generation;
-        record.fingerprint = fingerprint.clone();
-        record.updated_at = updated_at;
-        record.updated_by = "refresh".to_string();
-        record.reason = "refresh_ok".to_string();
-        record.rt_jti_prefix = jti.clone();
+        slot.state = SlotState::Shift;
+        slot.generation = next_generation;
+        slot.fingerprint = fingerprint.clone();
+        slot.rt_jti_prefix = jti.clone();
+        slot.updated_at = updated_at;
+        slot.updated_by = "refresh".to_string();
+        slot.reason = "refresh_ok".to_string();
     })
     .map_err(|error| format!("凭据所有者状态写入失败：{error}"))?;
     Ok(next_generation)
 }
 
-/// 刷新分类为 revoked（12153 / invalid_grant）：owner=revoked，generation 不变，粘性。
+/// 刷新分类为 revoked（12153 / invalid_grant）：`shift` 槽 revoked，generation 不变，粘性。
 pub fn record_refresh_revoked(account: &Value) -> Result<(), String> {
     let identity =
         store::account_key(account).ok_or_else(|| "账号缺少 id/uid，无法记录吊销".to_string())?;
@@ -499,16 +531,17 @@ pub fn record_refresh_revoked(account: &Value) -> Result<(), String> {
         let record = accounts
             .entry(identity.clone())
             .or_insert_with(|| default_record(account, updated_at));
-        record.owner = OwnerState::Revoked;
-        record.fingerprint = fingerprint.clone();
-        record.updated_at = updated_at;
-        record.updated_by = "refresh".to_string();
-        record.reason = "revoked".to_string();
+        let slot = &mut record.slots.shift;
+        slot.state = SlotState::Revoked;
+        slot.fingerprint = fingerprint.clone();
+        slot.updated_at = updated_at;
+        slot.updated_by = "refresh".to_string();
+        slot.reason = "revoked".to_string();
     })
     .map_err(|error| format!("凭据所有者状态写入失败：{error}"))
 }
 
-/// 请求结果未知（超时 / 响应丢失 / 写回失败）：owner=response_unknown，保留 inflight。
+/// 请求结果未知（超时 / 响应丢失 / 写回失败）：`shift` 槽 response_unknown，保留 inflight。
 pub fn record_refresh_response_unknown(account: &Value, reason: &str) -> Result<(), String> {
     let identity = store::account_key(account)
         .ok_or_else(|| "账号缺少 id/uid，无法记录未知结果".to_string())?;
@@ -519,21 +552,90 @@ pub fn record_refresh_response_unknown(account: &Value, reason: &str) -> Result<
         let record = accounts
             .entry(identity.clone())
             .or_insert_with(|| default_record(account, updated_at));
-        if record.owner == OwnerState::Revoked {
+        let slot = &mut record.slots.shift;
+        if slot.state == SlotState::Revoked {
             return;
         }
-        record.owner = OwnerState::ResponseUnknown;
-        record.fingerprint = fingerprint.clone();
-        record.updated_at = updated_at;
-        record.updated_by = "refresh".to_string();
-        record.reason = reason.clone();
+        slot.state = SlotState::ResponseUnknown;
+        slot.fingerprint = fingerprint.clone();
+        slot.updated_at = updated_at;
+        slot.updated_by = "refresh".to_string();
+        slot.reason = reason.clone();
     })
     .map_err(|error| format!("凭据所有者状态写入失败：{error}"))
 }
 
-/// OAuth 扫码重登 / 新增成功：owner=shift、generation=1、清 revoked。
-/// 这是**唯一**清除 revoked 的路径。
+/// OAuth 扫码重登 / 新增成功（旧调用）：按最保守范围清理快照（两侧都清）。
+/// 新调用方应使用 [`note_oauth_relogin_replacing`] 指明被替换的旧 family 指纹。
 pub fn note_oauth_relogin(saved: &Value) -> io::Result<()> {
+    note_oauth_relogin_inner(saved, None)
+}
+
+/// OAuth 扫码重登 / 新增成功，并指明被替换的旧 family 指纹（账号库覆盖前那一代的指纹）。
+///
+/// - 新 family 写入 `slots.shift`（`shift` / generation=1 / 新指纹），清 shift 槽 revoked；
+/// - **客户端槽（workbuddy / codebuddy_ide）各自独立，不被重置**；
+/// - 只清理「该客户端槽指纹 == 旧 family 指纹」的那一个客户端的登录态快照（那是同一
+///   family 的旧一代）；另一客户端自己的 family 快照保持不动（修「重登一端清掉另一端」）；
+/// - 无法给出旧指纹（`None`）：沿用旧行为两侧快照都清（保守）。
+pub fn note_oauth_relogin_replacing(
+    saved: &Value,
+    old_fingerprint: Option<&str>,
+) -> io::Result<()> {
+    note_oauth_relogin_inner(saved, old_fingerprint)
+}
+
+fn note_oauth_relogin_inner(saved: &Value, old_fingerprint: Option<&str>) -> io::Result<()> {
+    let Some(identity) = store::account_key(saved) else {
+        return Ok(());
+    };
+    let updated_at = now_ms();
+    let fingerprint = store::fingerprint_of(saved);
+    let jti = store::rt_jti_prefix(saved);
+    // 先读旧槽，判断哪些客户端快照属于被替换的旧 family，再写新 shift 槽。
+    let mut clear_workbuddy = old_fingerprint.is_none();
+    let mut clear_ide = old_fingerprint.is_none();
+    if let Some(old) = old_fingerprint.filter(|old| !old.is_empty()) {
+        if let OwnerFileState::Loaded(accounts) = store::read_owner_file() {
+            if let Some(record) = accounts.get(&identity) {
+                clear_workbuddy = record.slots.workbuddy.fingerprint == old;
+                clear_ide = record.slots.codebuddy_ide.fingerprint == old;
+            }
+        }
+    } else if old_fingerprint.is_some() {
+        // 明确给了空指纹（如首次新增账号）：不清理任何客户端快照。
+        clear_workbuddy = false;
+        clear_ide = false;
+    }
+    store::recover_owner_file_on_write(|accounts| {
+        let record = accounts
+            .entry(identity.clone())
+            .or_insert_with(|| default_record(saved, updated_at));
+        let shift = &mut record.slots.shift;
+        shift.state = SlotState::Shift;
+        shift.generation = 1;
+        shift.fingerprint = fingerprint.clone();
+        shift.rt_jti_prefix = jti.clone();
+        shift.updated_at = updated_at;
+        shift.updated_by = "oauth_relogin".to_string();
+        shift.reason = "oauth_relogin".to_string();
+    })?;
+    clear_inflight(&identity);
+    if clear_workbuddy {
+        super::handoff::forget(saved);
+    }
+    if clear_ide {
+        crate::modules::vscode_cn_inject::handoff::forget_snapshots_for_account(saved);
+    }
+    Ok(())
+}
+
+/// 重登后已把新一代凭据同步写入 CodeBuddy IDE（该账号正是 IDE 当前登录账号）：
+/// 新 family 交给 `codebuddy_ide` 槽，`shift` 槽清空；桌面端槽完全不动。
+///
+/// 为什么不能记 `shift`：新代 secret 已经由 IDE 持有，IDE 自己会用它续期；若 Shift 也
+/// 拿同一 family 的 RT 去刷，先刷的一方让另一方立刻 12153（`refresh.rs:1560`）。
+pub fn note_ide_relogin_synced(saved: &Value) -> io::Result<()> {
     let Some(identity) = store::account_key(saved) else {
         return Ok(());
     };
@@ -544,54 +646,69 @@ pub fn note_oauth_relogin(saved: &Value) -> io::Result<()> {
         let record = accounts
             .entry(identity.clone())
             .or_insert_with(|| default_record(saved, updated_at));
-        record.owner = OwnerState::Shift;
-        record.generation = 1;
-        record.fingerprint = fingerprint.clone();
-        record.updated_at = updated_at;
-        record.updated_by = "oauth_relogin".to_string();
-        record.reason = "oauth_relogin".to_string();
-        record.rt_jti_prefix = jti.clone();
+        record.slots.shift = SlotRecord::absent();
+        let slot = &mut record.slots.codebuddy_ide;
+        slot.state = SlotState::OfficialClient;
+        if slot.generation == 0 {
+            slot.generation = 1;
+        }
+        slot.updated_at = updated_at;
+        slot.updated_by = "relogin_ide_sync".to_string();
+        slot.reason = "relogin_ide_sync".to_string();
+        if !fingerprint.is_empty() {
+            slot.fingerprint = fingerprint.clone();
+        }
+        if !jti.is_empty() {
+            slot.rt_jti_prefix = jti.clone();
+        }
     })?;
     clear_inflight(&identity);
-    // 重登产生的是新一代：旧快照里的令牌已被服务端取代，留着只会在下次切回时被误用。
-    super::handoff::forget(saved);
+    // 新代已写进 IDE：该账号的旧 IDE 快照已被取代（桌面端快照不动）。
+    crate::modules::vscode_cn_inject::handoff::forget_snapshots_for_account(saved);
     Ok(())
 }
 
-/// 切号结果：target 已写进官方客户端 => official_client（保留 generation/fingerprint
-/// 作为「客户端已接管的已知代次」）；切换离开的 live 账号按交接是否可验证标记。
+/// `note_switch_outcome` 的一条待落盘更新（target 或 previous 各一条）。
+struct SwitchUpdate<'a> {
+    identity: String,
+    holder: OwnerHolder,
+    state: SlotState,
+    seed: &'a Value,
+    handoff_fingerprint: String,
+    rt_jti_prefix: String,
+}
+
+/// 切号结果：只更新**该客户端自己的槽**（`holder`），不动另一客户端槽、不动 `shift` 槽。
+///
+/// - target：该客户端槽 → `official_client`（保留已知代次/指纹，空时按目标补）；
+/// - previous_live（切走的 live 账号）：已验证交接 → `official_client` + 账号库指纹；
+///   未验证 → `handoff_pending`（保留已知指纹）。该槽 `revoked` 保持粘性。
 pub fn note_switch_outcome(
     target: &Value,
     previous_live: Option<&Value>,
     previous_live_credentials_verified: bool,
+    holder: OwnerHolder,
 ) -> io::Result<()> {
     let updated_at = now_ms();
-    // 每条更新自带「种子账号」：`or_insert_with` 新建记录时必须按**自己那条**算指纹与 jti。
-    // 旧实现统一拿 target 当种子，previous_live 的新记录会带上 target 的 RT 指纹
-    // （实测现场：两个不同账号的 fingerprint / rtJtiPrefix 完全相同），该账号此后一律判
-    // `generation_mismatch` 永久无法续期，诊断包里的 jti 也指向错误账号。
-    let mut updates: Vec<(String, OwnerState, bool, &Value, String)> = Vec::new();
+    let mut updates: Vec<SwitchUpdate<'_>> = Vec::new();
     if let Some(identity) = store::account_key(target) {
-        updates.push((
+        updates.push(SwitchUpdate {
             identity,
-            OwnerState::OfficialClient,
-            true,
-            target,
-            String::new(),
-        ));
+            holder,
+            state: SlotState::OfficialClient,
+            seed: target,
+            handoff_fingerprint: String::new(),
+            rt_jti_prefix: store::rt_jti_prefix(target),
+        });
     }
     if let Some(previous) = previous_live {
         if let Some(identity) = resolve_identity(previous) {
-            let owner = if previous_live_credentials_verified {
-                OwnerState::OfficialClient
+            let state = if previous_live_credentials_verified {
+                SlotState::OfficialClient
             } else {
-                OwnerState::HandoffPending
+                SlotState::HandoffPending
             };
-            // 已验证交接：账号库里这一条就是 adopt 到的「交接时那一代」。把指纹登记下来，
-            // 切回时 `claim_back_ownership` 才能证明「这一代自交接后没被轮换过」而放行；
-            // 不登记的话记录里仍是 adopt 之前的旧指纹，切回永远判不一致、只能 OAuth。
-            //
-            // 未验证交接（信封 / 读不出）不登记：我们拿不到客户端那一代，不能假装知道。
+            // 已验证交接：账号库里这一条就是 adopt 到的「交接时那一代」，登记指纹。
             let handoff_fingerprint = if previous_live_credentials_verified {
                 crate::modules::account::find_account(&identity)
                     .map(|record| store::fingerprint_of(&record))
@@ -599,75 +716,132 @@ pub fn note_switch_outcome(
             } else {
                 String::new()
             };
-            updates.push((identity, owner, false, previous, handoff_fingerprint));
+            let rt_jti_prefix = if previous_live_credentials_verified {
+                crate::modules::account::find_account(&identity)
+                    .map(|record| store::rt_jti_prefix(&record))
+                    .filter(|prefix| !prefix.is_empty())
+                    .unwrap_or_else(|| store::rt_jti_prefix(previous))
+            } else {
+                store::rt_jti_prefix(previous)
+            };
+            updates.push(SwitchUpdate {
+                identity,
+                holder,
+                state,
+                seed: previous,
+                handoff_fingerprint,
+                rt_jti_prefix,
+            });
         }
     }
     if updates.is_empty() {
         return Ok(());
     }
     store::update_owner_file(|accounts| {
-        for (identity, owner, keep_fingerprint, seed, handoff_fingerprint) in &updates {
+        for update in &updates {
             let record = accounts
-                .entry(identity.clone())
-                .or_insert_with(|| default_record(seed, updated_at));
-            // 吊销粘性：切换不得把 revoked 洗成 official_client / handoff_pending
-            // （只有 OAuth 重登能清除 revoked）。
-            if record.owner == OwnerState::Revoked {
+                .entry(update.identity.clone())
+                .or_insert_with(|| default_record(update.seed, updated_at));
+            let inherited_jti = record.slots.shift.rt_jti_prefix.clone();
+            let slot = record.slots.get_mut(update.holder);
+            // 吊销粘性：切换不得把该客户端槽的 revoked 洗成 official_client / handoff_pending。
+            if slot.state == SlotState::Revoked {
                 continue;
             }
-            record.owner = *owner;
-            record.updated_at = updated_at;
-            record.updated_by = "switch".to_string();
-            record.reason = "switch".to_string();
-            if !handoff_fingerprint.is_empty() {
-                // 交接登记：覆盖为「交出去的那一代」，切回时按它做指纹校验。
-                record.fingerprint = handoff_fingerprint.clone();
-            } else if *keep_fingerprint && record.fingerprint.is_empty() {
-                // 保留已知代次：客户端接管的可能正是这一代。
-                record.fingerprint = store::fingerprint_of(seed);
+            slot.state = update.state;
+            slot.updated_at = updated_at;
+            slot.updated_by = "switch".to_string();
+            slot.reason = "switch".to_string();
+            if !update.handoff_fingerprint.is_empty() {
+                slot.fingerprint = update.handoff_fingerprint.clone();
+            } else if slot.fingerprint.is_empty() {
+                // 首次写该槽 / 已有代次为空：按本条种子账号登记指纹（target 保已知代次，
+                // previous 未验证交接登记切走时那一代，供切回/诊断对齐）。
+                slot.fingerprint = store::fingerprint_of(update.seed);
+            }
+            if !update.rt_jti_prefix.is_empty() {
+                slot.rt_jti_prefix = update.rt_jti_prefix.clone();
+            } else if slot.rt_jti_prefix.is_empty() && !inherited_jti.is_empty() {
+                // 不透明 / 缺 jti 的目标 RT：不得把已登记的前缀清空（沿用原记录前缀）。
+                slot.rt_jti_prefix = inherited_jti;
             }
         }
     })?;
-    for (identity, _, _, _, _) in updates {
-        clear_inflight(&identity);
+    for update in updates {
+        clear_inflight(&update.identity);
     }
     Ok(())
 }
 
-/// 切走时已保存客户端登录态快照：把 `handoff_pending` 改判 `official_client`。
+/// 明文写回成功并生效后调用：账号库这份 family 从 `shift` 槽转给客户端槽。
 ///
-/// # 为什么允许
-///
-/// 快照是客户端自己写下的那一代（逐字节，含信封），切回时原样写回，既不需要 Shift 持有
-/// 明文 RT，也不存在「拿旧副本去刷新」的风险。这里只放宽「能不能切回」，**不放宽刷新**：
-/// 闸门仍按 `official_client` 禁止 Shift 发 RT。
-///
-/// 只从 `handoff_pending`（或已是 `official_client`）迁移；`revoked` 保持粘性，只有 OAuth
-/// 能清。快照在恢复成功后即被消费，这条记录也就自然失效。
-pub fn note_handoff_snapshot(account: &Value) -> Result<(), String> {
+/// - 清 `shift` 槽（一个 family 只属于一个槽，Shift 之后不得再刷它）；
+/// - 把该客户端槽记为 `official_client` 并登记写进去的代次指纹（`note_switch_outcome`
+///   在写回之前已记过意图，这里补写成功后的实际代次）；
+/// - 另一客户端槽不动；该槽 revoked / response_unknown 保持粘性。
+pub fn note_shift_family_transferred(account: &Value, holder: OwnerHolder) -> Result<(), String> {
     let Some(identity) = store::account_key(account) else {
         return Ok(());
     };
+    let fingerprint = store::fingerprint_of(account);
+    let jti = store::rt_jti_prefix(account);
     let updated_at = now_ms();
     store::update_owner_file(|accounts| {
         let Some(record) = accounts.get_mut(&identity) else {
             return;
         };
-        if !matches!(
-            record.owner,
-            OwnerState::HandoffPending | OwnerState::OfficialClient
-        ) {
-            return;
+        let shift_generation = record.slots.shift.generation;
+        if record.slots.shift.state == SlotState::Shift {
+            record.slots.shift = SlotRecord::absent();
         }
-        record.owner = OwnerState::OfficialClient;
-        record.updated_at = updated_at;
-        record.updated_by = "switch_handoff".to_string();
-        record.reason = "handoff_snapshot".to_string();
+        if !fingerprint.is_empty() {
+            let slot = record.slots.get_mut(holder);
+            if !matches!(slot.state, SlotState::Revoked | SlotState::ResponseUnknown) {
+                slot.state = SlotState::OfficialClient;
+                slot.generation = slot.generation.max(shift_generation).max(1);
+                slot.fingerprint = fingerprint.clone();
+                slot.rt_jti_prefix = jti.clone();
+                slot.updated_at = updated_at;
+                slot.updated_by = "switch_transfer".to_string();
+                slot.reason = "shift_family_transferred".to_string();
+            }
+        }
     })
     .map_err(|error| format!("凭据所有者状态写入失败：{error}"))
 }
 
-/// 导入 export / 备份 / 旧 .info：owner=unknown、generation=0；revoked 保持粘性。
+/// 切走时已保存客户端登录态快照：把该客户端槽的 `handoff_pending` 改判 `official_client`。
+///
+/// 只动 `holder` 槽；该槽 `revoked` 保持粘性，`shift` 槽与另一客户端槽不动。
+pub fn note_handoff_snapshot(account: &Value, holder: OwnerHolder) -> Result<(), String> {
+    let Some(identity) = store::account_key(account) else {
+        return Ok(());
+    };
+    let updated_at = now_ms();
+    let rt_jti_prefix = store::rt_jti_prefix(account);
+    store::update_owner_file(|accounts| {
+        let Some(record) = accounts.get_mut(&identity) else {
+            return;
+        };
+        let slot = record.slots.get_mut(holder);
+        if !matches!(
+            slot.state,
+            SlotState::HandoffPending | SlotState::OfficialClient
+        ) {
+            return;
+        }
+        slot.state = SlotState::OfficialClient;
+        slot.updated_at = updated_at;
+        slot.updated_by = "switch_handoff".to_string();
+        slot.reason = "handoff_snapshot".to_string();
+        if !rt_jti_prefix.is_empty() {
+            slot.rt_jti_prefix = rt_jti_prefix.clone();
+        }
+    })
+    .map_err(|error| format!("凭据所有者状态写入失败：{error}"))
+}
+
+/// 导入 export / 备份 / 旧 .info：shift 槽 unknown、generation=0；revoked 保持粘性。
 pub fn note_import(account: &Value) {
     let Some(identity) = resolve_identity(account) else {
         return;
@@ -678,22 +852,30 @@ pub fn note_import(account: &Value) {
         let record = accounts
             .entry(identity.clone())
             .or_insert_with(|| default_record(&imported, updated_at));
-        if record.owner == OwnerState::Revoked {
+        if record.slots.shift.state == SlotState::Revoked
+            || record.slots.workbuddy.state == SlotState::Revoked
+            || record.slots.codebuddy_ide.state == SlotState::Revoked
+        {
             return;
         }
-        record.owner = OwnerState::Unknown;
-        record.generation = 0;
-        record.updated_at = updated_at;
-        record.updated_by = "import".to_string();
-        record.reason = "import".to_string();
-        record.rt_jti_prefix = store::rt_jti_prefix(&imported);
+        let mut slots = AccountSlots::empty();
+        slots.shift = SlotRecord {
+            state: SlotState::Unknown,
+            generation: 0,
+            fingerprint: store::fingerprint_of(&imported),
+            rt_jti_prefix: store::rt_jti_prefix(&imported),
+            updated_at,
+            updated_by: "import".to_string(),
+            reason: "import".to_string(),
+        };
+        record.slots = slots;
     });
     if let Err(error) = result {
         eprintln!("[credential-owner] 导入账号的所有权状态写入失败：{error}");
     }
 }
 
-/// 从官方 live 导入：owner=official_client（客户端已持有），generation 保持，缺失时 1。
+/// 从官方 live 导入：`workbuddy` 槽记 official_client，generation 保持，缺失时 1。
 pub fn note_import_local(saved: &Value) -> io::Result<()> {
     let Some(identity) = store::account_key(saved) else {
         return Ok(());
@@ -705,42 +887,30 @@ pub fn note_import_local(saved: &Value) -> io::Result<()> {
         let record = accounts
             .entry(identity.clone())
             .or_insert_with(|| default_record(saved, updated_at));
-        // 不覆盖 revoked：吊销粘性，只有 OAuth 能清。
-        if record.owner == OwnerState::Revoked {
+        // 官方 live 导入 = 账号库这份 token 属于 WorkBuddy 客户端：shift 槽清空，
+        // 只记 workbuddy 槽（不覆盖该槽的 revoked 粘性）。
+        if record.slots.workbuddy.state == SlotState::Revoked {
             return;
         }
-        record.owner = OwnerState::OfficialClient;
-        if record.generation == 0 {
-            record.generation = 1;
+        record.slots.shift = SlotRecord::absent();
+        let slot = &mut record.slots.workbuddy;
+        slot.state = SlotState::OfficialClient;
+        if slot.generation == 0 {
+            slot.generation = 1;
         }
-        record.fingerprint = fingerprint.clone();
-        record.updated_at = updated_at;
-        record.updated_by = "import".to_string();
-        record.reason = "import_local".to_string();
-        record.rt_jti_prefix = jti.clone();
+        slot.fingerprint = fingerprint.clone();
+        slot.rt_jti_prefix = jti.clone();
+        slot.updated_at = updated_at;
+        slot.updated_by = "import".to_string();
+        slot.reason = "import_local".to_string();
     })?;
     clear_inflight(&identity);
     Ok(())
 }
 
-/// 从官方客户端只读接回（ISS-10 决策 #13）：把 `revoked` / `handoff_pending` 的 owner
-/// 转到 `official_client`。
-///
-/// # 为什么这里允许覆盖 revoked（AGENTS.md 第 9 节四件事）
-///
-/// 1. **理由**：被吊销 / 交接中的账号，用户后来在官方客户端重新登录，客户端手上已有
-///    这一代新凭据。Shift 只读接回即可恢复切号与展示，不必再强制手工 OAuth。调用方
-///    （refresh.rs 的 `try_adopt_revoked_from_client`）已先做「同 uid + live 代次更新 +
-///    可解明文」三条校验；跨 uid / 信封 / 不更新一律不会走到这里。
-/// 2. **影响**：接回后闸门仍按 `official_client` 阻断主动 RT 刷新（客户端持有凭据，
-///    Shift 不抢刷），凭据只用于切号与展示。本函数不做身份复核，身份责任在调用方——
-///    若校验被绕过，跨账号接回会把 A 的凭据写进 B。
-/// 3. **后续计划**：长期保留。将来若引入「服务端会话有效性」独立校验，接回是否仍由
-///    客户端凭据证明，需重新评估。
-/// 4. **登记位置**：本函数注释 + AGENTS.md 第 9 节例外索引；revoked 粘性的其余清除路径
-///    仍是 OAuth 重登（`note_oauth_relogin`）。
-///
-/// 代次沿用记录已知值（缺失 0 → 1），fingerprint / jti 刷新为当前 RT 指纹。
+/// 从官方 live 接回（ISS-10 决策 #13 / 保活采纳）：只更新 `workbuddy` 槽为
+/// official_client（generation 缺失时置 1，指纹/jti 为当前 RT）。`shift` 槽与
+/// `codebuddy_ide` 槽互不影响。
 pub fn adopt_from_client(saved: &Value) -> Result<(), String> {
     let Some(identity) = store::account_key(saved) else {
         return Err("账号缺少 id/uid，无法记录接回状态".to_string());
@@ -752,115 +922,228 @@ pub fn adopt_from_client(saved: &Value) -> Result<(), String> {
         let record = accounts
             .entry(identity.clone())
             .or_insert_with(|| default_record(saved, updated_at));
-        record.owner = OwnerState::OfficialClient;
-        if record.generation == 0 {
-            record.generation = 1;
+        let slot = &mut record.slots.workbuddy;
+        slot.state = SlotState::OfficialClient;
+        if slot.generation == 0 {
+            slot.generation = 1;
         }
-        record.fingerprint = fingerprint.clone();
-        record.updated_at = updated_at;
-        record.updated_by = "adopt_from_client".to_string();
-        record.reason = "adopted_from_client".to_string();
-        record.rt_jti_prefix = jti.clone();
+        slot.fingerprint = fingerprint.clone();
+        slot.rt_jti_prefix = jti.clone();
+        slot.updated_at = updated_at;
+        slot.updated_by = "adopt_from_client".to_string();
+        slot.reason = "adopted_from_client".to_string();
     })
     .map_err(|e| format!("凭据所有者状态写入失败：{e}"))?;
     clear_inflight(&identity);
-    // 客户端当前就在用这个账号：live 才是最新一代，旧快照已无意义。
+    // 客户端当前就在用这个账号：live 才是最新一代，桌面端旧快照已无意义。
     super::handoff::forget(saved);
     Ok(())
 }
 
-/// `live 已被官方客户端轮换，但本工具拿不到这一代明文` 的证据迁移。
+/// `live 已被客户端轮换` 的证据迁移：只更新 `holder` 槽（客户端槽），不动另一客户端槽。
 ///
-/// # 为什么必须做
-///
-/// 信封 live（WorkBuddy 5.6+）下 adopt 拿不到 refresh token，账号库里那一代大概率已被
-/// 服务端消费。若 owner 仍是 `shift`，闸门按旧指纹判「代次一致」放行，下一次续期就发一条
-/// 死 RT，得到 12153 → `revoked`（粘性，只有 OAuth 能清）。实测现场：账号 12-08 21:49
-/// 续期成功、12-09 00:46 变 1153 revoked，中间本工具没有任何写回。
-///
-/// 这里只把 owner 改判成 `official_client` 并保留 generation / fingerprint（它们代表
-/// 「本工具最后已知的一代」）：不发请求、不改账号库、不动 revoked / handoff_pending。
-pub fn note_live_rotated(account: &Value) -> Result<(), String> {
+/// - 若 `shift` 槽持有且与 live 是同一代（明文指纹一致；信封读不到指纹时保守视为同族）→
+///   把 family 从 `shift` 槽转给该客户端槽（Shift 不再续期它）；
+/// - 否则只把该客户端槽标为 official_client，并把可读到的指纹/jti 记下；
+/// - 该槽 `revoked` / `response_unknown` 保持粘性。
+pub fn note_live_rotated(account: &Value, holder: OwnerHolder) -> Result<(), String> {
     let Some(identity) = store::account_key(account) else {
         return Ok(());
     };
     let updated_at = now_ms();
+    let live_fp = store::fingerprint_of(account);
+    let live_jti = store::rt_jti_prefix(account);
     store::update_owner_file(|accounts| {
         let Some(record) = accounts.get_mut(&identity) else {
             return;
         };
-        // 只在「本机是所有者」时改判：revoked 只有 OAuth 能清，交接中要用户确认。
-        if record.owner != OwnerState::Shift {
+        let shift_slot = record.slots.shift.clone();
+        let holder_state = record.slots.get(holder).state;
+        if matches!(
+            holder_state,
+            SlotState::Revoked | SlotState::ResponseUnknown
+        ) {
             return;
         }
-        record.owner = OwnerState::OfficialClient;
-        record.updated_at = updated_at;
-        record.updated_by = "live_rotated".to_string();
-        record.reason = "live_rotated".to_string();
+        // 仅当可证明同族（明文指纹相等），或信封读不到指纹且该客户端槽没有登记到
+        // 「与 shift 不同」的指纹（独立 family 证据）时，才保守地把 shift family 转给它。
+        let holder_has_distinct_family = holder_state == SlotState::OfficialClient
+            && !record.slots.get(holder).fingerprint.is_empty()
+            && record.slots.get(holder).fingerprint != shift_slot.fingerprint;
+        let shift_taken = shift_slot.state == SlotState::Shift
+            && if live_fp.is_empty() {
+                !holder_has_distinct_family
+            } else {
+                shift_slot.fingerprint == live_fp
+            };
+        if shift_taken {
+            record.slots.shift = SlotRecord::absent();
+            let slot = record.slots.get_mut(holder);
+            slot.state = SlotState::OfficialClient;
+            slot.generation = slot.generation.max(shift_slot.generation).max(1);
+            slot.fingerprint = shift_slot.fingerprint;
+            slot.rt_jti_prefix = if live_jti.is_empty() {
+                shift_slot.rt_jti_prefix
+            } else {
+                live_jti
+            };
+            slot.updated_at = updated_at;
+            slot.updated_by = "live_rotated".to_string();
+            slot.reason = "live_rotated".to_string();
+            return;
+        }
+        let slot = record.slots.get_mut(holder);
+        if matches!(
+            slot.state,
+            SlotState::Absent | SlotState::Unknown | SlotState::HandoffPending
+        ) {
+            slot.state = SlotState::OfficialClient;
+        }
+        if !live_fp.is_empty() {
+            slot.fingerprint = live_fp;
+        }
+        if !live_jti.is_empty() {
+            slot.rt_jti_prefix = live_jti;
+        }
+        slot.updated_at = updated_at;
+        slot.updated_by = "live_rotated".to_string();
+        slot.reason = "live_rotated".to_string();
     })
     .map_err(|error| format!("凭据所有者状态写入失败：{error}"))
 }
 
-/// 客户端已不再使用该账号（live 缺失或指向别的 uid）时，把所有权收回本工具。
-///
-/// 只接 `official_client` / `handoff_pending`，且要求记录里的指纹与账号库当前 RT 一致
-/// （证明手上这条就是最后登记的那一代）。`revoked` 不在此列：那是服务端已拒绝，本地
-/// 收回只会再撞一次 12153。
-pub fn claim_back_ownership(account: &Value) -> Result<(), String> {
+/// 该账号在指定客户端是否有可用登录态快照（与切号闸门同一口径）。
+fn client_snapshot_available(account: &Value, holder: OwnerHolder) -> bool {
+    match holder {
+        OwnerHolder::WorkBuddy => super::handoff::is_available(account),
+        OwnerHolder::CodeBuddyIde => {
+            let flavor = match crate::modules::account::variant_of(account) {
+                crate::modules::variant::WbVariant::Cn => {
+                    crate::modules::vscode_cn_inject::CodeBuddyIdeFlavor::Cn
+                }
+                crate::modules::variant::WbVariant::Ai => {
+                    crate::modules::vscode_cn_inject::CodeBuddyIdeFlavor::Intl
+                }
+            };
+            crate::modules::vscode_cn_inject::handoff::is_available(flavor, account)
+        }
+    }
+}
+
+/// 把某客户端槽的凭据收回为 Shift 自有：仅当该槽 `official_client` / `handoff_pending`、
+/// 无该客户端快照、且账号库 token 指纹等于该槽登记指纹（证明是最后登记的那一代）。
+fn claim_back_client_slot(account: &Value, holder: OwnerHolder) -> Result<(), String> {
     let Some(identity) = store::account_key(account) else {
         return Ok(());
     };
-    // 有可用登录态快照的账号不能收回：账号库里这条明文 RT 大概率是「交接那一代」之前
-    // 的旧副本，一旦 owner=shift，下一次续期就会拿它去刷，正是 #88 的 12153 现场。
-    // 切回时走 `handoff::restore_for_switch`（原样写回客户端自己的那一代），不放宽刷新。
-    if super::handoff::is_available(account) {
+    if client_snapshot_available(account, holder) {
         return Err("已保存客户端登录态快照：切回时按快照恢复，不能收回所有权".to_string());
     }
     let fingerprint = store::fingerprint_of(account);
     if fingerprint.is_empty() {
         return Err("本机没有明文 refresh token，不能收回所有权（请走交接或 OAuth）".to_string());
     }
-    // 注意不能复用 `shift_fingerprint_matches`：它要求 `owner == Shift`，而这里正要
-    // 从 official_client / handoff_pending 收回，按那个口径会永远返回 false。
-    let registered = match store::read_owner_file() {
-        OwnerFileState::Loaded(accounts) => accounts.get(&identity).map(|r| r.fingerprint.clone()),
+    let record = match store::read_owner_file() {
+        OwnerFileState::Loaded(accounts) => accounts.get(&identity).cloned(),
         _ => None,
     };
-    if registered.as_deref() != Some(fingerprint.as_str()) {
+    let Some(record) = record else {
+        return Err("本机手上这一代未登记，不能收回所有权（请走交接或 OAuth）".to_string());
+    };
+    let slot = record.slots.get(holder).clone();
+    if !matches!(
+        slot.state,
+        SlotState::OfficialClient | SlotState::HandoffPending
+    ) {
+        return Err("该客户端当前未持有该账号，不能收回所有权（请走交接或 OAuth）".to_string());
+    }
+    if slot.fingerprint != fingerprint {
         return Err("本机手上这一代未登记，不能收回所有权（请走交接或 OAuth）".to_string());
     }
     let updated_at = now_ms();
+    let mut failure = None;
     store::update_owner_file(|accounts| {
         let Some(record) = accounts.get_mut(&identity) else {
+            failure = Some("记录已不存在".to_string());
             return;
         };
+        let current = record.slots.get(holder).clone();
         if !matches!(
-            record.owner,
-            OwnerState::OfficialClient | OwnerState::HandoffPending
-        ) {
+            current.state,
+            SlotState::OfficialClient | SlotState::HandoffPending
+        ) || current.fingerprint != fingerprint
+        {
+            failure = Some("本机手上这一代未登记，不能收回所有权（请走交接或 OAuth）".to_string());
             return;
         }
-        record.generation = record.generation.saturating_add(1).max(1);
-        record.owner = OwnerState::Shift;
-        record.updated_at = updated_at;
-        record.updated_by = "claim_back".to_string();
-        record.reason = "client_released".to_string();
+        // 吊销粘性：shift 槽 revoked 时不因收回而洗白。
+        if record.slots.shift.state == SlotState::Revoked {
+            failure = Some("本机续期已被上游拒绝（revoked），请重新登录（OAuth）恢复".to_string());
+            return;
+        }
+        *record.slots.get_mut(holder) = SlotRecord::absent();
+        let next_generation = current
+            .generation
+            .max(record.slots.shift.generation)
+            .saturating_add(1)
+            .max(1);
+        let shift = &mut record.slots.shift;
+        shift.state = SlotState::Shift;
+        shift.generation = next_generation;
+        shift.fingerprint = current.fingerprint.clone();
+        shift.rt_jti_prefix = current.rt_jti_prefix.clone();
+        shift.updated_at = updated_at;
+        shift.updated_by = "claim_back".to_string();
+        shift.reason = "client_released".to_string();
     })
     .map_err(|error| format!("凭据所有者状态写入失败：{error}"))?;
+    if let Some(error) = failure {
+        return Err(error);
+    }
     clear_inflight(&identity);
     Ok(())
 }
 
-/// 切号前置：只对「交接已验证」的 `official_client` 尝试收回所有权。
+/// 客户端已不再使用该账号（live 缺失或指向别的 uid）时，把所有权收回本工具。
 ///
-/// 返回是否真的收回。`handoff_pending`（信封 live / 交接未验证）**不收回**：我们拿不到
-/// 客户端交接出去的那一代，写回账号库里的旧 RT 可能已被轮换，切回会直接把整族撞吊销；
-/// 这类账号仍然只能走安全交接或 OAuth。
+/// 依次尝试两个客户端槽：只收「该槽官方持有/交接中 + 该客户端无可用快照 + 账号库指纹
+/// 等于该槽登记指纹」的那一个（`revoked` 不洗白）。调用方包括 IDE 切号后自愈
+/// （`switch_watch::real_heal_refresh`）与保活对账（`refresh.rs` 的 handoff_pending 换号）。
+pub fn claim_back_ownership(account: &Value) -> Result<(), String> {
+    let mut last_error = None;
+    for holder in [OwnerHolder::WorkBuddy, OwnerHolder::CodeBuddyIde] {
+        let state = match store::read_owner_file() {
+            OwnerFileState::Loaded(accounts) => store::account_key(account)
+                .and_then(|identity| accounts.get(&identity).map(|r| r.slots.get(holder).state)),
+            _ => None,
+        };
+        if matches!(
+            state,
+            Some(SlotState::OfficialClient | SlotState::HandoffPending)
+        ) {
+            match claim_back_client_slot(account, holder) {
+                Ok(()) => return Ok(()),
+                Err(error) => last_error = Some(error),
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| {
+        "没有可收回的客户端持有记录，不能收回所有权（请走交接或 OAuth）".to_string()
+    }))
+}
+
+/// 切号前置：只对 **WorkBuddy 自己的槽** 尝试收回（`holder=codebuddy_ide` 的凭据绝不经
+/// 桌面端切号路径收回——那会把同一 family 先后交给两个客户端，先刷的一方让另一方 12153）。
 pub fn claim_back_for_switch(account: &Value) -> bool {
-    if owner_state_lookup(account) != OwnerLookup::State(OwnerState::OfficialClient) {
+    let state = match store::read_owner_file() {
+        OwnerFileState::Loaded(accounts) => store::account_key(account)
+            .and_then(|identity| accounts.get(&identity).map(|r| r.slots.workbuddy.state)),
+        _ => None,
+    };
+    if state != Some(SlotState::OfficialClient) {
         return false;
     }
-    claim_back_ownership(account).is_ok()
+    claim_back_client_slot(account, OwnerHolder::WorkBuddy).is_ok()
 }
 
 /// 删除账号：移除所有权记录与 inflight（账号已不存在，留着只会误导）。
@@ -890,66 +1173,311 @@ pub fn switch_precondition(account: &Value, target_is_current_live: bool) -> Res
 /// `handoff_ready` 必须由 [`super::handoff::is_available`] 判定（uid / 有效期 / 退出标记 /
 /// 信封 keyId 全部通过）。放行后调用方**只能**走快照原样写回，不得回退到账号库里的明文
 /// 副本——那一代很可能已被客户端轮换，写回去就是 12153。
+/// 同 [`switch_precondition`]，额外放行「有可用登录态快照」的官方客户端目标（桌面端语义）。
 pub fn switch_precondition_with_handoff(
     account: &Value,
     target_is_current_live: bool,
     handoff_ready: bool,
 ) -> Result<(), String> {
     let role = store::read_renewal_role();
-    if role.role == RenewalRole::ReadOnly {
-        return Err(block_message(RtBlock::ReadOnlyDevice));
-    }
-    match owner_state_lookup(account) {
-        OwnerLookup::State(OwnerState::Shift) => {
-            // shift 只代表“本机是所有者”，不代表**手里这条快照**就是已登记的那一代：
-            // 指纹不一致说明账号库被别的程序/备份改过。把这种未证明代次写进官方客户端
-            // 会直接造成 issue #88 的形态，因此切号也必须先过代次校验。
-            if shift_fingerprint_matches(account) {
-                Ok(())
-            } else {
-                Err(block_message(RtBlock::GenerationMismatch))
-            }
-        }
-        OwnerLookup::State(OwnerState::OfficialClient)
-            if target_is_current_live || handoff_ready =>
-        {
-            Ok(())
-        }
-        // 交接中但已有可用快照：快照就是这一代的证明，允许按快照切回（不走明文写回）。
-        OwnerLookup::State(OwnerState::HandoffPending) if handoff_ready => Ok(()),
-        OwnerLookup::State(OwnerState::OfficialClient) => {
-            Err(block_message(RtBlock::OfficialClientOwned))
-        }
-        OwnerLookup::State(OwnerState::Revoked) => Err(block_message(RtBlock::Revoked)),
-        OwnerLookup::State(OwnerState::ResponseUnknown) => {
-            Err(block_message(RtBlock::ResponseUnknown))
-        }
-        OwnerLookup::State(OwnerState::HandoffPending) => {
-            Err(block_message(RtBlock::HandoffPending))
-        }
-        OwnerLookup::State(OwnerState::Unknown) => Err(block_message(RtBlock::OwnerUnknown)),
-        OwnerLookup::Missing => Err(block_message(RtBlock::MigrationRequired)),
-        OwnerLookup::Unavailable => Err(block_message(RtBlock::OwnerStateUnavailable)),
-        OwnerLookup::NoIdentity => Err(block_message(RtBlock::OwnerUnknown)),
+    let owner_file = store::read_owner_file();
+    client_switch_path_in(
+        account,
+        OwnerHolder::WorkBuddy,
+        target_is_current_live,
+        handoff_ready,
+        false,
+        &role,
+        &owner_file,
+    )
+    .map(|_| ())
+}
+
+/// 读 owner 文件里的记录（只读；无记录 / 文件不可用 → None）。
+fn owner_record_lookup_in<'a>(
+    owner_file: &'a OwnerFileState,
+    account: &Value,
+) -> Option<&'a OwnerRecord> {
+    let identity = store::account_key(account)?;
+    match owner_file {
+        OwnerFileState::Loaded(accounts) => accounts.get(&identity),
+        _ => None,
     }
 }
 
-/// 当前账号库里这条记录的 RT 指纹是否等于 owner 记录登记的指纹（shift 前置校验用）。
-fn shift_fingerprint_matches(account: &Value) -> bool {
-    let Some(identity) = store::account_key(account) else {
-        return false;
-    };
-    let OwnerFileState::Loaded(accounts) = store::read_owner_file() else {
-        return false;
-    };
-    let Some(record) = accounts.get(&identity) else {
-        return false;
-    };
-    if record.owner != OwnerState::Shift {
-        return false;
+/// 记录里的官方客户端持有者（只读；无记录 / 文件不可用 → None）。
+pub fn owner_holder_lookup(account: &Value) -> Option<OwnerHolder> {
+    let owner_file = store::read_owner_file();
+    owner_record_lookup_in(&owner_file, account).and_then(|record| record.holder)
+}
+
+/// 某持有者槽的读取结果（三态 + 槽状态；`Absent` 与 `Unknown` 区分，fail closed）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlotLookup {
+    Missing,
+    Unavailable,
+    NoIdentity,
+    NoRecord,
+    State(SlotState),
+}
+
+impl SlotLookup {
+    pub fn slot_state(self) -> Option<SlotState> {
+        match self {
+            Self::State(state) => Some(state),
+            Self::NoRecord => Some(SlotState::Absent),
+            _ => None,
+        }
     }
-    let fingerprint = store::fingerprint_of(account);
-    !fingerprint.is_empty() && record.fingerprint == fingerprint
+}
+
+pub fn slot_lookup_in(
+    owner_file: &OwnerFileState,
+    account: &Value,
+    holder: OwnerHolder,
+) -> SlotLookup {
+    let Some(identity) = store::account_key(account) else {
+        return SlotLookup::NoIdentity;
+    };
+    match owner_file {
+        OwnerFileState::Missing => SlotLookup::Missing,
+        OwnerFileState::Unavailable => SlotLookup::Unavailable,
+        OwnerFileState::Loaded(accounts) => match accounts.get(&identity) {
+            Some(record) => SlotLookup::State(record.slots.get(holder).state),
+            None => SlotLookup::NoRecord,
+        },
+    }
+}
+
+/// 某客户端槽的读取结果（只读）。
+pub fn slot_lookup(account: &Value, holder: OwnerHolder) -> SlotLookup {
+    let owner_file = store::read_owner_file();
+    slot_lookup_in(&owner_file, account, holder)
+}
+
+pub fn shift_slot_lookup_in(owner_file: &OwnerFileState, account: &Value) -> SlotLookup {
+    let Some(identity) = store::account_key(account) else {
+        return SlotLookup::NoIdentity;
+    };
+    match owner_file {
+        OwnerFileState::Missing => SlotLookup::Missing,
+        OwnerFileState::Unavailable => SlotLookup::Unavailable,
+        OwnerFileState::Loaded(accounts) => match accounts.get(&identity) {
+            Some(record) => SlotLookup::State(record.slots.shift.state),
+            None => SlotLookup::NoRecord,
+        },
+    }
+}
+
+pub fn shift_slot_lookup(account: &Value) -> SlotLookup {
+    let owner_file = store::read_owner_file();
+    shift_slot_lookup_in(&owner_file, account)
+}
+
+/// Shift 槽当前是否持有可续期的 family（`shift` 状态）。
+pub fn shift_slot_active(account: &Value) -> bool {
+    matches!(
+        shift_slot_lookup(account),
+        SlotLookup::State(SlotState::Shift)
+    )
+}
+
+/// 某客户端切号的写回路径（只读判定，与写回执行共用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientSwitchPath {
+    /// 目标就是该客户端当前 live 账号：空操作，不写任何凭据。
+    Noop,
+    /// 用该客户端自己的登录态快照原样写回（不碰账号库与另一客户端）。
+    Snapshot,
+    /// 把账号库里的 shift family 明文写给该客户端（写成功后清 shift 槽：转移归属）。
+    PlaintextTransfer,
+    /// 用账号库里的该客户端 family 明文写回（同代重写/收回；不涉及 shift 槽）。
+    PlaintextReclaim,
+}
+
+impl ClientSwitchPath {
+    pub fn is_plaintext(self) -> bool {
+        matches!(self, Self::PlaintextTransfer | Self::PlaintextReclaim)
+    }
+}
+
+fn need_login_message(holder: OwnerHolder) -> String {
+    match holder {
+        OwnerHolder::WorkBuddy => "该账号当前尚未在 WorkBuddy 中登录：请在 WorkBuddy 中打开登录页，用该账号扫码登录一次；之后即可正常切换，且不会影响 CodeBuddy IDE 等其他客户端的登录状态。".to_string(),
+        OwnerHolder::CodeBuddyIde => "该账号当前尚未在 CodeBuddy IDE 中登录：请在 CodeBuddy IDE 中打开登录页，用该账号扫码登录一次；之后即可正常切换，且不会影响 WorkBuddy 等其他客户端的登录状态。".to_string(),
+    }
+}
+
+fn client_owned_message(holder: OwnerHolder) -> String {
+    match holder {
+        OwnerHolder::WorkBuddy => block_message(RtBlock::OfficialClientOwned),
+        OwnerHolder::CodeBuddyIde => "该账号由 CodeBuddy IDE 持有但本机没有可用的登录态快照：请在 CodeBuddy IDE 中重新登录该账号一次，或在 WorkBuddy Shift 中重新登录（OAuth）后再切换。".to_string(),
+    }
+}
+
+fn client_handoff_pending_message(holder: OwnerHolder) -> String {
+    match holder {
+        OwnerHolder::WorkBuddy => block_message(RtBlock::HandoffPending),
+        OwnerHolder::CodeBuddyIde => "该账号的 CodeBuddy IDE 登录态交接尚未完成且无可用快照：请在 CodeBuddy IDE 中重新登录该账号一次。".to_string(),
+    }
+}
+
+fn client_revoked_message(holder: OwnerHolder) -> String {
+    match holder {
+        OwnerHolder::WorkBuddy => block_message(RtBlock::Revoked),
+        OwnerHolder::CodeBuddyIde => "该账号在 CodeBuddy IDE 中的登录凭据已被吊销（12153），请在 CodeBuddy IDE 中重新登录该账号一次。".to_string(),
+    }
+}
+
+/// 核心判定：切到 `holder` 客户端时该走哪条写回路径（只读，不写盘）。
+///
+/// 顺序：readonly → 目标即 live（Noop；该槽 revoked 仍拒）→ shift 槽持有且指纹一致
+/// （PlaintextTransfer，写后清 shift 槽）→ 该客户端自己的槽：
+/// `official_client`（快照 → Snapshot；无快照但账号库就是该槽那一代 → PlaintextReclaim；
+/// 否则拒并给交接/OAuth 文案）、`handoff_pending`（快照 → Snapshot；否则拒）、
+/// `revoked` / `response_unknown` / `unknown` / `absent` 各自阻断（absent → 该客户端需登录）。
+pub(crate) fn client_switch_path_in(
+    account: &Value,
+    holder: OwnerHolder,
+    target_is_current_live: bool,
+    snapshot_ready: bool,
+    allow_reclaim: bool,
+    role: &RoleSnapshot,
+    owner_file: &OwnerFileState,
+) -> Result<ClientSwitchPath, String> {
+    if role.role == RenewalRole::ReadOnly {
+        return Err(block_message(RtBlock::ReadOnlyDevice));
+    }
+    let record = match owner_file {
+        OwnerFileState::Missing => return Err(block_message(RtBlock::MigrationRequired)),
+        OwnerFileState::Unavailable => return Err(block_message(RtBlock::OwnerStateUnavailable)),
+        OwnerFileState::Loaded(accounts) => {
+            store::account_key(account).and_then(|identity| accounts.get(&identity))
+        }
+    };
+    let absent = SlotRecord::absent();
+    let slot = record
+        .map(|record| record.slots.get(holder))
+        .unwrap_or(&absent);
+    let shift = record.map(|record| &record.slots.shift).unwrap_or(&absent);
+    // 目标客户端当前 live 就是这个账号：空操作（该客户端自己的 revoked 仍粘性阻断）。
+    if target_is_current_live {
+        return match slot.state {
+            SlotState::Revoked => Err(client_revoked_message(holder)),
+            _ => Ok(ClientSwitchPath::Noop),
+        };
+    }
+    // 该客户端槽自己已持有且有可用快照：优先按它自己的快照原样写回（不碰 shift 槽；
+    // 双端各自授权并存时保留 Shift 自己的 family）。
+    if snapshot_ready
+        && matches!(
+            slot.state,
+            SlotState::OfficialClient | SlotState::HandoffPending
+        )
+    {
+        return Ok(ClientSwitchPath::Snapshot);
+    }
+    // 否则若 shift 槽持有：过代次校验后明文写回，写成功后把 family 从 shift 槽转给该客户端。
+    if shift.state == SlotState::Shift {
+        let fingerprint = store::fingerprint_of(account);
+        if fingerprint.is_empty() || shift.fingerprint != fingerprint {
+            return Err(block_message(RtBlock::GenerationMismatch));
+        }
+        return Ok(ClientSwitchPath::PlaintextTransfer);
+    }
+    match slot.state {
+        SlotState::OfficialClient => {
+            let fingerprint = store::fingerprint_of(account);
+            if allow_reclaim && !fingerprint.is_empty() && slot.fingerprint == fingerprint {
+                Ok(ClientSwitchPath::PlaintextReclaim)
+            } else {
+                Err(client_owned_message(holder))
+            }
+        }
+        SlotState::HandoffPending => {
+            if snapshot_ready {
+                Ok(ClientSwitchPath::Snapshot)
+            } else {
+                Err(client_handoff_pending_message(holder))
+            }
+        }
+        SlotState::Revoked => Err(client_revoked_message(holder)),
+        SlotState::ResponseUnknown => Err(block_message(RtBlock::ResponseUnknown)),
+        SlotState::Unknown => Err(block_message(RtBlock::OwnerUnknown)),
+        SlotState::Absent => {
+            if snapshot_ready {
+                // 升级过渡：槽记录可能缺失（旧单记录迁移 / 记录被清），但该客户端自己的
+                // 快照仍在（快照可用 = 该客户端曾持有该账号）；原样写回快照是安全的。
+                Ok(ClientSwitchPath::Snapshot)
+            } else {
+                Err(need_login_message(holder))
+            }
+        }
+        SlotState::Shift => Err(block_message(RtBlock::OwnerUnknown)),
+    }
+}
+
+/// WorkBuddy 桌面端切号计划（执行与预检共用）：读当前角色/所有权/桌面端快照可用性，
+/// 允许 PlaintextReclaim（先尝试收回 WorkBuddy 自己槽的同一代）。
+pub fn desktop_switch_plan(
+    account: &Value,
+    target_is_current_live: bool,
+) -> Result<ClientSwitchPath, String> {
+    let role = store::read_renewal_role();
+    let owner_file = store::read_owner_file();
+    let snapshot_ready = !target_is_current_live && super::handoff::is_available(account);
+    client_switch_path_in(
+        account,
+        OwnerHolder::WorkBuddy,
+        target_is_current_live,
+        snapshot_ready,
+        true,
+        &role,
+        &owner_file,
+    )
+}
+
+/// CodeBuddy IDE 切号计划（CN / 国际版共用）：读角色/所有权/IDE 快照可用性。
+pub fn ide_switch_plan(
+    account: &Value,
+    target_is_current_live: bool,
+) -> Result<ClientSwitchPath, String> {
+    let role = store::read_renewal_role();
+    let owner_file = store::read_owner_file();
+    let snapshot_ready =
+        !target_is_current_live && client_snapshot_available(account, OwnerHolder::CodeBuddyIde);
+    // IDE 侧不放开 PlaintextReclaim：没有自身快照就不能拿账号库里那份「可能已过时」的
+    // 副本覆盖 IDE（旧 ide_switch_gate 同语义）。
+
+    client_switch_path_in(
+        account,
+        OwnerHolder::CodeBuddyIde,
+        target_is_current_live,
+        snapshot_ready,
+        false,
+        &role,
+        &owner_file,
+    )
+}
+
+/// 只读预检：WorkBuddy 桌面端切到该账号是否会放行（与执行共用同一判定，不写盘）。
+pub fn desktop_switch_precheck(
+    account: &Value,
+    target_is_current_live: bool,
+    handoff_ready: bool,
+) -> Result<(), String> {
+    let role = store::read_renewal_role();
+    let owner_file = store::read_owner_file();
+    client_switch_path_in(
+        account,
+        OwnerHolder::WorkBuddy,
+        target_is_current_live,
+        handoff_ready,
+        true,
+        &role,
+        &owner_file,
+    )
+    .map(|_| ())
 }
 
 fn block_message(block: RtBlock) -> String {
@@ -1127,6 +1655,21 @@ pub fn check_rt_request_readonly(account: &Value, own_attempt: Option<&str>) -> 
 /// 只读：绝不写盘、绝不发请求、绝不推进代次；账号 id 用账号库稳定 id，
 /// 不含 uid / email / token。
 pub fn renewal_ownership_snapshot() -> Value {
+    renewal_ownership_snapshot_with_ide_uids(
+        crate::modules::codebuddy_cn_ide::active_cn_ide_uid(),
+        crate::modules::codebuddy_ide::active_intl_ide_uid(),
+    )
+}
+
+/// [`renewal_ownership_snapshot`] 的可测内核：IDE 当前登录 uid 由调用方注入。
+///
+/// 生产走 [`renewal_ownership_snapshot`] 只读一次真实 IDE 登录态；单测必须传桩，
+/// 不能读本机真实 IDE secret——Windows 上 DPAPI 对同用户进程可解，装了 CodeBuddy CN
+/// 且已登录的开发机会读到真实 uid，令「IDE 当前登录 = 账号」的断言随环境漂移。
+pub(super) fn renewal_ownership_snapshot_with_ide_uids(
+    cn_ide_uid: Option<String>,
+    ai_ide_uid: Option<String>,
+) -> Value {
     let role = store::read_renewal_role();
     let owner_file = store::read_owner_file();
     let accounts = crate::modules::account::load_accounts();
@@ -1136,6 +1679,11 @@ pub fn renewal_ownership_snapshot() -> Value {
     // （与 adopt 同一放行条件，见下方）。
     let mut live_by_variant: std::collections::HashMap<&'static str, Option<Value>> =
         std::collections::HashMap::new();
+    // CodeBuddy IDE 当前登录 uid（每档只读一次）：用于把「IDE 正在使用」并入 `live`。
+    let ide_live_by_variant: std::collections::HashMap<&'static str, Option<String>> =
+        [("cn", cn_ide_uid), ("ai", ai_ide_uid)]
+            .into_iter()
+            .collect();
     let entries: Vec<Value> = accounts
         .iter()
         .map(|account| {
@@ -1143,7 +1691,7 @@ pub fn renewal_ownership_snapshot() -> Value {
             let live_root = live_by_variant
                 .entry(variant.as_str())
                 .or_insert_with(|| crate::modules::auth_file::read_auth_file(variant));
-            let live = live_root
+            let wb_live = live_root
                 .as_ref()
                 .is_some_and(|root| crate::modules::auth_file::same_account(account, root));
             // `handoffClaimable` 与 `adopt_plaintext_live_credentials` 同真假：
@@ -1155,7 +1703,36 @@ pub fn renewal_ownership_snapshot() -> Value {
             let handoff_claimable = live_root.as_ref().is_some_and(|root| {
                 crate::modules::refresh::live_root_has_plaintext_credentials(account, root)
             });
-            snapshot_entry(account, &role, &owner_file, live, handoff_claimable)
+            // IDE 侧的只读投影：当前登录 uid + 该账号是否有可用 IDE 快照。
+            let uid = account
+                .get("uid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let ide_live = !uid.is_empty()
+                && ide_live_by_variant
+                    .get(variant.as_str())
+                    .and_then(|current| current.as_deref())
+                    .is_some_and(|current| current == uid);
+            let ide_flavor = match variant {
+                crate::modules::variant::WbVariant::Cn => {
+                    crate::modules::vscode_cn_inject::CodeBuddyIdeFlavor::Cn
+                }
+                crate::modules::variant::WbVariant::Ai => {
+                    crate::modules::vscode_cn_inject::CodeBuddyIdeFlavor::Intl
+                }
+            };
+            let ide_snapshot_available =
+                crate::modules::vscode_cn_inject::handoff::is_available(ide_flavor, account);
+            snapshot_entry(
+                account,
+                &role,
+                &owner_file,
+                wb_live,
+                ide_live,
+                handoff_claimable,
+                ide_snapshot_available,
+            )
         })
         .collect();
     json!({
@@ -1171,23 +1748,33 @@ fn snapshot_entry(
     account: &Value,
     role: &RoleSnapshot,
     owner_file: &OwnerFileState,
-    live: bool,
+    wb_live: bool,
+    ide_live: bool,
     handoff_claimable: bool,
+    ide_snapshot_available: bool,
 ) -> Value {
+    // `live` 是「官方客户端（桌面端或 IDE）当前登录的就是这个账号」的兼容投影。
+    let live = wb_live || ide_live;
     let identity = store::account_key(account).unwrap_or_default();
+    // 条目所属档位：宿主列表与顶部续期条只展示一个档位，横幅计数必须按它过滤，
+    // 否则国内版页头会把国际版账号的「官方客户端持有」也数进来。
+    let variant = crate::modules::account::variant_of(account);
     let record = match owner_file {
         OwnerFileState::Loaded(accounts) => accounts.get(&identity),
         _ => None,
     };
-    let (owner, generation, updated_at, updated_by, rt_jti_prefix) = match record {
-        Some(record) => (
-            record.owner.as_str(),
-            record.generation,
-            record.updated_at,
-            record.updated_by.as_str(),
-            record.rt_jti_prefix.as_str(),
+    // v1 兼容字段一律由槽派生（slot 是唯一真相）。
+    let mirror = record.map(|record| record.slots.legacy_mirror());
+    let (owner, generation, updated_at, updated_by, rt_jti_prefix, holder) = match mirror.as_ref() {
+        Some(mirror) => (
+            mirror.owner.as_str(),
+            mirror.generation,
+            mirror.updated_at,
+            mirror.updated_by.as_str(),
+            mirror.rt_jti_prefix.as_str(),
+            mirror.holder,
         ),
-        None => ("unknown", 0, 0, "unknown", ""),
+        None => ("unknown", 0, 0, "unknown", "", None),
     };
     let blocked = snapshot_block(account, role, owner_file, record);
     // 这里只下发恢复**步骤**，不再拼 `标题：步骤`：账号卡已经把标题（徽标）与原因
@@ -1196,30 +1783,73 @@ fn snapshot_entry(
         Some(block) => (block.code().to_string(), block.recovery().to_string()),
         None => ("allowed".to_string(), String::new()),
     };
-    // 有登录态快照的 official_client 可以直接切回：不要再让用户去「安全交接 / OAuth」。
-    // 只改恢复文案，不改闸门结论（allowed 仍为 false：Shift 依然不会发 RT）。
-    let handoff_available = super::handoff::is_available(account);
+    // 有登录态快照的官方客户端可以直接切回：不要再让用户去「安全交接 / OAuth」。
+    let wb_snapshot_available = super::handoff::is_available(account);
+    let handoff_available = wb_snapshot_available || ide_snapshot_available;
     if handoff_available && owner == "official_client" && !live {
         recovery = "已保存客户端登录态快照：切回时按快照恢复，无需重新授权。".to_string();
     }
-    // 客户端正在用的就是这个账号：一切正常，只是本机不续期。别让它看起来像故障，
-    // 更不要给「重新登录」——用户点它等于把正在用的账号重登一遍。
+    // 客户端正在用的就是这个账号：一切正常，只是本机不续期。
     if live && owner == "official_client" {
         recovery = "本机不会为它续期；需要切走时直接切号即可。".to_string();
     }
+    // IDE 持有且既非 live 又无可用快照：安全交接只认 WorkBuddy 桌面认证文件，对 IDE 账号
+    // 必然失败，所以要给出 IDE 专属恢复路径（不是「退出官方客户端再安全交接」）。
+    if holder == Some(OwnerHolder::CodeBuddyIde)
+        && owner == "official_client"
+        && !live
+        && !handoff_available
+    {
+        recovery = "该账号由 CodeBuddy IDE 持有，且本机没有可用的登录态快照：请在 WorkBuddy Shift 中重新登录（OAuth）一次后再切换。".to_string();
+    }
+    // 逐客户端切号预检：与切号执行路径共用同一判定（只读、不写盘），供前端弹窗打开即
+    // 禁用「确认切换」并显示准确原因，不必等点击后才知道被拦。
+    let workbuddy_gate = client_switch_path_in(
+        account,
+        OwnerHolder::WorkBuddy,
+        wb_live,
+        wb_snapshot_available,
+        true,
+        role,
+        owner_file,
+    );
+    let ide_gate = client_switch_path_in(
+        account,
+        OwnerHolder::CodeBuddyIde,
+        ide_live,
+        ide_snapshot_available,
+        false,
+        role,
+        owner_file,
+    );
     json!({
         "accountId": identity,
+        // 条目所属档位（`cn` / `ai`）：前端顶部续期条按当前档位过滤计数。
+        "variant": variant.as_str(),
         "owner": owner,
+        "holder": holder.map(OwnerHolder::as_str),
         "generation": generation,
         "allowed": blocked.is_none(),
         "reason": reason,
         "recovery": recovery,
         "handoffAvailable": handoff_available,
-        // 客户端当前 live 的就是这个账号（界面据此区分「正在使用」与「切走后待恢复」）。
+        // 官方客户端（WorkBuddy 桌面端或 CodeBuddy IDE）当前 live 的就是这个账号
+        // （界面据此区分「正在使用」与「切走后待恢复」）。
         "live": live,
         // 当前能否安全交接。口径见 `renewal_ownership_snapshot`：只表示 live 明文可 adopt，
         // 不表示角色允许、owner 允许、或官方客户端已经退出。旧前端不认识这个键，忽略即可。
         "handoffClaimable": handoff_claimable,
+        // 逐客户端切号预检（只读）：`allowed=false` 时 `message` 是可直接展示的中文原因。
+        "switch": {
+            "workbuddy": {
+                "allowed": workbuddy_gate.is_ok(),
+                "message": workbuddy_gate.err(),
+            },
+            "codebuddy_ide": {
+                "allowed": ide_gate.is_ok(),
+                "message": ide_gate.err(),
+            },
+        },
         "updatedAt": updated_at,
         "updatedBy": updated_by,
         "rtJtiPrefix": rt_jti_prefix,
@@ -1258,20 +1888,30 @@ fn snapshot_block(
     let Some(record) = record else {
         return Some(RtBlock::OwnerUnknown);
     };
-    match record.owner {
-        OwnerState::Shift => {
+    // Shift 续期只看 shift 槽（客户端槽互不影响）。
+    match record.slots.shift.state {
+        SlotState::Shift => {
             let fingerprint = store::fingerprint_of(account);
-            if fingerprint.is_empty() || record.fingerprint != fingerprint {
+            if fingerprint.is_empty() || record.slots.shift.fingerprint != fingerprint {
                 Some(RtBlock::GenerationMismatch)
             } else {
                 None
             }
         }
-        OwnerState::OfficialClient => Some(RtBlock::OfficialClientOwned),
-        OwnerState::HandoffPending => Some(RtBlock::HandoffPending),
-        OwnerState::Unknown => Some(RtBlock::OwnerUnknown),
-        OwnerState::ResponseUnknown => Some(RtBlock::ResponseUnknown),
-        OwnerState::Revoked => Some(RtBlock::Revoked),
+        SlotState::OfficialClient => Some(RtBlock::OfficialClientOwned),
+        SlotState::Absent => {
+            if record.slots.workbuddy.state == SlotState::HandoffPending
+                || record.slots.codebuddy_ide.state == SlotState::HandoffPending
+            {
+                Some(RtBlock::HandoffPending)
+            } else {
+                Some(RtBlock::OfficialClientOwned)
+            }
+        }
+        SlotState::HandoffPending => Some(RtBlock::HandoffPending),
+        SlotState::Unknown => Some(RtBlock::OwnerUnknown),
+        SlotState::ResponseUnknown => Some(RtBlock::ResponseUnknown),
+        SlotState::Revoked => Some(RtBlock::Revoked),
     }
 }
 
@@ -1326,14 +1966,27 @@ pub fn claim_shift_handoff(account_id: &str) -> Result<Value, String> {
         let record = accounts
             .entry(identity.clone())
             .or_insert_with(|| default_record(&adopted, updated_at));
-        next_generation = record.generation.saturating_add(1).max(1);
-        record.owner = OwnerState::Shift;
-        record.generation = next_generation;
-        record.fingerprint = fingerprint.clone();
-        record.updated_at = updated_at;
-        record.updated_by = "handoff".to_string();
-        record.reason = "handoff_claim".to_string();
-        record.rt_jti_prefix = jti.clone();
+        // 注意：旧 shift 槽 revoked 表示「同一 family 被上游拒绝」；这里接管的是 WorkBuddy
+        // live 里**新验证过的明文 family**（不同族），允许写入 shift 槽并按新族恢复。
+        next_generation = record
+            .slots
+            .shift
+            .generation
+            .max(record.slots.workbuddy.generation)
+            .saturating_add(1)
+            .max(1);
+        // 桌面端明文 live 这份 family 交给 Shift：shift 槽持有；workbuddy 槽清空；
+        // codebuddy_ide 槽与其快照完全不动。
+        record.slots.workbuddy = SlotRecord::absent();
+        record.slots.shift = SlotRecord {
+            state: SlotState::Shift,
+            generation: next_generation,
+            fingerprint: fingerprint.clone(),
+            rt_jti_prefix: jti.clone(),
+            updated_at,
+            updated_by: "handoff".to_string(),
+            reason: "handoff_claim".to_string(),
+        };
     })
     .map_err(|error| format!("交接结果写回所有权状态失败：{error}"))?;
     clear_inflight(&identity);
@@ -1369,15 +2022,16 @@ pub(crate) fn seed_owner_state_for_test(account: &Value, owner: OwnerState) {
     store::update_owner_file(move |accounts| {
         accounts.insert(
             identity,
-            OwnerRecord {
+            OwnerRecord::from_legacy_fields(
                 owner,
-                generation: 1,
-                fingerprint: fingerprint.clone(),
+                None,
+                1,
+                &fingerprint,
+                &jti,
                 updated_at,
-                updated_by: "test_seed".to_string(),
-                reason: "test_seed".to_string(),
-                rt_jti_prefix: jti.clone(),
-            },
+                "test_seed",
+                "test_seed",
+            ),
         );
     })
     .expect("seed_owner_state_for_test: 写 owner 文件失败");
@@ -1398,15 +2052,16 @@ pub(crate) fn seed_owner_shift_for_test(account: &Value) {
     store::update_owner_file(move |accounts| {
         accounts.insert(
             identity,
-            OwnerRecord {
-                owner: OwnerState::Shift,
-                generation: 1,
-                fingerprint: fingerprint.clone(),
+            OwnerRecord::from_legacy_fields(
+                OwnerState::Shift,
+                None,
+                1,
+                &fingerprint,
+                &jti,
                 updated_at,
-                updated_by: "test_seed".to_string(),
-                reason: "test_seed".to_string(),
-                rt_jti_prefix: jti.clone(),
-            },
+                "test_seed",
+                "test_seed",
+            ),
         );
     })
     .expect("seed_owner_shift_for_test: 写 owner 文件失败");

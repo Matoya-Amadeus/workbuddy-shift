@@ -5,6 +5,257 @@ use super::session_link::*;
 #[allow(unused_imports)]
 use super::status::*;
 use super::*;
+use crate::modules::credential_owner;
+use crate::modules::vscode_cn_inject::{self, CodeBuddyIdeFlavor};
+
+/// 前置闸判定后的写回策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IdeWritePath {
+    /// 按登录态快照原样写回（客户端自己那一代，免 OAuth）。
+    Snapshot,
+    /// 用账号库 token 重建 secret（修复后的 build_session_json）。
+    Plaintext,
+    /// 目标就是当前 live 账号：空操作，不覆盖 secret。
+    Noop,
+}
+
+/// 当前 live uid 是否等于目标账号 uid（空操作切换，不覆盖 secret）。
+pub(crate) fn current_uid_is_target(current_uid: Option<&str>, account: &Value) -> bool {
+    let Some(current) = current_uid.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Some(target) = account
+        .get("uid")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    current == target
+}
+
+/// 切号前的零请求收敛：若 IDE 已把**目标账号**轮换到新一代（账号库还是旧代），先回填
+/// 账号库并记 `holder=codebuddy_ide`，再让前置闸按最新 owner 状态判定。
+///
+/// 为什么必须有：owner=shift 的账号被 IDE 客户端自行轮换后，保活对账（E）要等下一轮才能
+/// 发现；这个窗口里切号会按「shift + 指纹匹配」放行，把账号库的旧代明文写回 IDE，覆盖掉
+/// 客户端刚拿到的新一代 → 下次 IDE 刷新 12153（正是「切一下就 401」的根）。回填后 owner
+/// 变 `official_client`，前置闸自然落到「空操作 / 快照」分支，绝不写旧代。方向由
+/// `ide_adopt_decision` 守卫（只认能证明 IDE 更新的情况），0 HTTP、不写 IDE。
+pub(crate) fn reconcile_ide_newer_generation(
+    flavor: CodeBuddyIdeFlavor,
+    account_id: &str,
+    acc: &Value,
+    user_data_dir: Option<&Path>,
+) -> bool {
+    let Ok(Some(secret)) = vscode_cn_inject::read_codebuddy_ide_secret(flavor, user_data_dir)
+    else {
+        return false;
+    };
+    let stored = account::find_account(account_id).unwrap_or_else(|| acc.clone());
+    let Some(next) = vscode_cn_inject::handoff::ide_adopt_decision(&stored, &secret) else {
+        return false;
+    };
+    let shift_active = credential_owner::shift_slot_active(&stored);
+    let Ok(lock) = crate::modules::auth_file::try_acquire_credential_write_lock() else {
+        return false;
+    };
+    let persisted = account::upsert_account(&next).is_ok();
+    drop(lock);
+    if !persisted {
+        return false;
+    }
+    if shift_active {
+        // 账号库 token 原是 Shift 自己的 family：IDE 已切到新一代 → 转给 ide 槽。
+        let _ = credential_owner::note_shift_family_transferred(
+            &next,
+            credential_owner::OwnerHolder::CodeBuddyIde,
+        );
+    } else {
+        let _ =
+            credential_owner::note_live_rotated(&next, credential_owner::OwnerHolder::CodeBuddyIde);
+    }
+    crate::modules::error_log::record(
+        "ide_switch_reconcile",
+        "precheck",
+        &format!("flavor={} accountId={account_id}", flavor.product_label()),
+    );
+    true
+}
+
+/// 关闭/复制**之前**的 owner 前置闸（与桌面端 `switch_precondition_with_handoff` 同序）：
+/// revoked / 无快照的 official_client / handoff_pending 在关 IDE 前就拦下，避免
+/// 「关了客户端才报错」或「会话已复制才中止」。`current_uid` 由调用方注入（各档位
+/// 探测函数不同），便于纯逻辑复用。
+/// 计算本次切换的写回路径（与 `inject_session_and_finish` 写入侧评估同源；0 HTTP）。
+///
+/// 先做零请求的「IDE 已轮换到新一代」收敛，再按最新 owner 状态过闸。
+pub(crate) fn evaluate_write_path(
+    flavor: CodeBuddyIdeFlavor,
+    account_id: &str,
+    acc: &Value,
+    current_uid: Option<&str>,
+    user_data_dir: Option<&Path>,
+) -> Result<IdeWritePath, String> {
+    // 先把「IDE 已轮换到新一代」的窗口收敛掉（0 HTTP），再按槽判定写回路径。
+    reconcile_ide_newer_generation(flavor, account_id, acc, user_data_dir);
+    let is_current_live = current_uid_is_target(current_uid, acc);
+    credential_owner::ide_switch_plan(acc, is_current_live)
+        .map(client_switch_path_to_ide_write_path)
+}
+
+/// `credential_owner::ClientSwitchPath` → IDE 写回路径（切号执行与预检共用）。
+pub(crate) fn client_switch_path_to_ide_write_path(
+    path: credential_owner::ClientSwitchPath,
+) -> IdeWritePath {
+    match path {
+        credential_owner::ClientSwitchPath::Noop => IdeWritePath::Noop,
+        credential_owner::ClientSwitchPath::Snapshot => IdeWritePath::Snapshot,
+        credential_owner::ClientSwitchPath::PlaintextTransfer
+        | credential_owner::ClientSwitchPath::PlaintextReclaim => IdeWritePath::Plaintext,
+    }
+}
+
+pub(crate) fn precheck_ide_switch(
+    flavor: CodeBuddyIdeFlavor,
+    account_id: &str,
+    acc: &Value,
+    current_uid: Option<&str>,
+    user_data_dir: Option<&Path>,
+) -> Result<(), String> {
+    evaluate_write_path(flavor, account_id, acc, current_uid, user_data_dir)
+        .map(|_| ())
+        .map_err(|error| {
+            crate::modules::error_log::record(
+                "ide_switch_gate_blocked",
+                "precheck",
+                &format!(
+                    "flavor={} accountId={account_id} reason={error}",
+                    flavor.product_label()
+                ),
+            );
+            format!("已阻止切换以保护客户端登录态：{error}")
+        })
+}
+
+/// 关闭 IDE 之前的探活 + 陈旧先刷新（**只在 Plaintext 路径生效**，0 副作用可回滚）。
+///
+/// - `Snapshot` / `Noop`：原样返回账号，不探活、不刷新（不碰 IDE 持有的一代）；
+/// - `Plaintext`：先探活（401/403 → 拒绝提示重登；HTML/非 JSON/5xx → 拒绝提示稍后重试；
+///   超时/连接失败 → 放行并记录）；探活通过但 `refreshedAt` 超过 4 小时且 `restart=true`
+///   时先走唯一刷新闸门拿新一代；被拒时不关 IDE、不写 secret、不改 owner。
+///
+/// 拒绝信息里不含任何令牌内容；成功日志只记结论与 `accountId`。
+pub(crate) fn prepare_switch_target_before_close(
+    account_id: &str,
+    acc: Value,
+    restart: bool,
+    data_dir: &Path,
+) -> Result<Value, String> {
+    let flavor = CodeBuddyIdeFlavor::Cn;
+    let write_path = evaluate_write_path(
+        flavor,
+        account_id,
+        &acc,
+        super::active_cn_ide_uid().as_deref(),
+        Some(data_dir),
+    )?;
+    let now = now_ms();
+    let prepared = super::switch_probe::prepare_plaintext_target_with(
+        &acc,
+        write_path,
+        restart,
+        now,
+        super::switch_probe::probe_target_sync,
+        super::switch_probe::refresh_target_sync,
+    )
+    .map_err(|error| {
+        crate::modules::error_log::record(
+            "backend",
+            "切号前检查未通过",
+            &format!("accountId={account_id} writePath={write_path:?} error={error}"),
+        );
+        error
+    })?;
+    let refreshed_age_ms = prepared
+        .account
+        .get("refreshedAt")
+        .and_then(Value::as_i64)
+        .map(|ts| now.saturating_sub(ts));
+    let probed = super::switch_probe::probe_needed_for_write_path(write_path);
+    crate::modules::error_log::record(
+        "backend",
+        if probed {
+            "切号前探活"
+        } else {
+            "切号前跳过探活"
+        },
+        &format!(
+            "accountId={account_id} verdict={} refreshed={} refreshSkip={} refreshedAtAgeMs={refreshed_age_ms:?} writePath={write_path:?}",
+            if probed {
+                prepared.verdict.as_str()
+            } else {
+                "skipped"
+            },
+            prepared.refreshed,
+            prepared.refresh_skip.unwrap_or("-"),
+        ),
+    );
+    Ok(prepared.account)
+}
+
+/// 纯函数：从当前 IDE secret 明文解析「切走账号」（outgoing，账号库匹配）并从入参账号库取出。
+///
+/// secret 缺失 / 非法 / 与目标同 uid（空操作切换）/ 账号库无匹配 → None。
+/// 复用 `handoff::snapshot_from_secret` 同一份 uid 解析，避免两处口径分叉。
+pub(crate) fn outgoing_account_from_secret(
+    secret: Option<&str>,
+    flavor: CodeBuddyIdeFlavor,
+    target_uid: &str,
+    accounts: &[Value],
+) -> Option<Value> {
+    let secret = secret?;
+    let snap = vscode_cn_inject::handoff::snapshot_from_secret(secret, flavor, now_ms())?;
+    if snap.uid == target_uid.trim() {
+        return None;
+    }
+    accounts
+        .iter()
+        .find(|acc| {
+            acc.get("uid")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .map(|uid| uid == snap.uid.as_str())
+                .unwrap_or(false)
+        })
+        .cloned()
+}
+
+/// 明文注入前的并发保护（对齐桌面端 `write_back_credentials` 的锁内重读 + 新鲜度校验）：
+/// 调用方已持有 credentials 写锁；重读账号库，若本次快照 `acc` 已被刷新超越则放弃写回
+/// （fail-closed，不用旧令牌覆盖刚续期的新令牌）。
+pub(crate) fn verify_plaintext_snapshot_current(
+    acc: &Value,
+    account_id: &str,
+) -> Result<(), String> {
+    let fresh = account::find_account(account_id);
+    crate::modules::auth_file::ensure_snapshot_is_current(acc, fresh.as_ref(), None)
+        .map_err(|error| format!("已放弃写回登录态：{error}"))
+}
+
+/// 读取 IDE 当前 secret 并解析切走账号（供两条注入路径的 `note_switch_outcome` previous_live）。
+pub(crate) fn previous_live_account(
+    flavor: CodeBuddyIdeFlavor,
+    target_uid: &str,
+    user_data_dir: Option<&Path>,
+) -> Option<Value> {
+    let secret = vscode_cn_inject::read_codebuddy_ide_secret(flavor, user_data_dir)
+        .ok()
+        .flatten();
+    let accounts = account::load_accounts();
+    outgoing_account_from_secret(secret.as_deref(), flavor, target_uid, &accounts)
+}
 
 #[cfg(target_os = "macos")]
 pub(super) fn close_codebuddy_cn_macos(timeout_secs: i64) -> Result<(), String> {
@@ -203,7 +454,10 @@ pub fn close_codebuddy_cn(timeout_secs: i64) -> Result<(), String> {
 pub(super) fn validate_macos_cn_startup(app: &Path) -> Result<(), String> {
     let main_patterns = macos_cn_main_patterns(Some(app));
     let deadline = Instant::now() + Duration::from_secs(30);
-    let sustain = Duration::from_secs(10);
+    // 只要求进程活满 3s 即确认启动成功（原 10s 让每次切号多等 7s）。
+    // 判据仍是"活满窗口才成功、窗口内消失才是立即退出"，缩短的只是观察窗，
+    // 不影响"启动后立即退出"的检测语义；deadline 30s 不变，慢启动机器仍有足够时间。
+    let sustain = Duration::from_secs(3);
     let mut seen_at: Option<Instant> = None;
     while Instant::now() < deadline {
         let now = Instant::now();
@@ -322,6 +576,16 @@ pub fn launch_codebuddy_cn() -> Result<(), String> {
 /// 切换 CodeBuddy CN IDE 账号：关进程 → 注入 secret → 启动。
 pub fn switch_account(account_id: &str, restart: bool) -> Result<Value, String> {
     let (acc, data_dir) = validate_switch_target(account_id)?;
+    // owner 前置闸放在关闭 IDE 之前（与桌面端 execute.rs 同序）：被拦时不关客户端。
+    precheck_ide_switch(
+        CodeBuddyIdeFlavor::Cn,
+        account_id,
+        &acc,
+        super::active_cn_ide_uid().as_deref(),
+        Some(&data_dir),
+    )?;
+    // 探活 + 陈旧先刷新（只在 Plaintext 路径）：被拒时在关闭 IDE 之前返回，不关客户端。
+    let acc = prepare_switch_target_before_close(account_id, acc, restart, &data_dir)?;
 
     if restart {
         eprintln!("[codebuddy-cn-ide] closing CodeBuddy CN…");
@@ -364,23 +628,143 @@ pub(crate) fn inject_session_and_finish(
     data_dir: &Path,
     restart: bool,
 ) -> Result<Value, String> {
-    let session = build_session_json(acc);
-    eprintln!("[codebuddy-cn-ide] injecting secret…");
-    let db_path = inject_codebuddy_cn_secret(&session, Some(data_dir)).map_err(|err| {
-        if err.contains("Safe Storage") || err.contains("Keychain") {
-            format!(
-                "注入登录状态失败：{err}\n\n请先手动打开 CodeBuddy CN 并登录一次，确保 Keychain 中存在「CodeBuddy CN Safe Storage」条目后再试。"
-            )
-        } else {
-            err
+    // 切走前先存当前 live 账号的登录态快照（IDE 已关闭但 secret 仍是它写下的那一代）。
+    // 采集失败只降级、不阻断切号；之后切回将因无快照走 OAuth（与改造前一致）。
+    // 注意：采集必须在计算 handoff_ready / 前置闸之前，因为采集后目标可能刚好有快照。
+    let captured = match vscode_cn_inject::handoff::capture_previous(
+        vscode_cn_inject::CodeBuddyIdeFlavor::Cn,
+        acc,
+        Some(data_dir),
+    ) {
+        Ok(captured) => captured,
+        Err(error) => {
+            eprintln!("[codebuddy-cn-ide] 保存登录态快照失败（降级为交接中）：{error}");
+            false
         }
-    })?;
+    };
+
+    // 写入侧兜底收敛：关闭 IDE 后 secret 不变，但保活对账可能还没跑到——先按最新代次收敛
+    // owner，再评估闸门（否则窗口内会把账号库旧代写回 IDE，覆盖客户端新代）。
+    reconcile_ide_newer_generation(CodeBuddyIdeFlavor::Cn, account_id, acc, Some(data_dir));
+
+    // 分槽前置闸（与桌面端同源判定）：只按 codebuddy_ide 槽 / shift 槽给出写回路径，
+    // 另一客户端槽（workbuddy）与它互不影响。
+    let is_current_live = current_uid_is_target(super::active_cn_ide_uid().as_deref(), acc);
+    let write_path = match credential_owner::ide_switch_plan(acc, is_current_live) {
+        Ok(path) => client_switch_path_to_ide_write_path(path),
+        Err(error) => {
+            crate::modules::error_log::record(
+                "ide_switch_gate_blocked",
+                "switch",
+                &format!("flavor=cn accountId={account_id} reason={error}"),
+            );
+            // 写入侧兜底拦截：此路径只可能来自「precheck 通过后、写入前状态变化」的窗口，
+            // 若本次重启已关闭客户端，按桌面端 `relaunch_on_block` 语义重新拉起，避免用户无客户端可用。
+            if restart {
+                eprintln!("[codebuddy-cn-ide] 被前置闸拦截，重新拉起 CodeBuddy CN…");
+                let _ = launch_codebuddy_cn();
+            }
+            return Err(format!("已阻止切换以保护客户端登录态：{error}"));
+        }
+    };
+
+    // 切走的账号（当前 IDE 登录、非目标）：与桌面端 previous_live 同义，用于 owner 迁移标注。
+    let target_uid = get_str(acc, "uid").unwrap_or_default();
+    let previous_live = previous_live_account(
+        vscode_cn_inject::CodeBuddyIdeFlavor::Cn,
+        &target_uid,
+        Some(data_dir),
+    );
+    // 先落所有权意图再写回（与桌面端 execute.rs 同序）：target 记 official_client（Shift 不再续期），
+    // 切走账号按「快照是否已采集验证」记 official_client / handoff_pending；revoked 粘性不洗白。
+    // 快照已保存 → 把切走账号从 handoff_pending 改判 official_client（切回可按快照过闸）。
+    if let Err(error) = credential_owner::note_switch_outcome(
+        acc,
+        previous_live.as_ref(),
+        captured,
+        credential_owner::OwnerHolder::CodeBuddyIde,
+    ) {
+        eprintln!("[codebuddy-cn-ide] 记录续期所有权失败（下一轮续期闸门可能拦截）：{error}");
+    }
+    if captured {
+        if let Some(previous) = previous_live.as_ref() {
+            if let Err(error) = credential_owner::note_handoff_snapshot(
+                previous,
+                credential_owner::OwnerHolder::CodeBuddyIde,
+            ) {
+                eprintln!("[codebuddy-cn-ide] 记录快照所有权失败（下次切回可能走 OAuth）：{error}");
+            }
+        }
+    }
+
+    // 按前置闸结论分流写回：快照原样恢复 / 明文重建 / 空操作（不覆盖）。
+    let (restored, db_path) = match write_path {
+        IdeWritePath::Noop => {
+            eprintln!("[codebuddy-cn-ide] 目标已是当前登录账号，跳过 secret 写入");
+            let path = vscode_cn_inject::codebuddy_cn_state_db_path()
+                .ok_or_else(|| "无法定位 CodeBuddy CN state 数据库".to_string())?;
+            (false, path)
+        }
+        IdeWritePath::Snapshot => {
+            let restored_path = vscode_cn_inject::handoff::restore_for_switch(
+                vscode_cn_inject::CodeBuddyIdeFlavor::Cn,
+                acc,
+                Some(data_dir),
+            )?;
+            let Some(path) = restored_path else {
+                // 前置闸判定有快照，但恢复时失效（并发 / 过期）→ fail closed，不回退明文。
+                return Err(
+                    "登录态快照在处理过程中失效，已中止切换；请重新登录该账号后重试".to_string(),
+                );
+            };
+            eprintln!("[codebuddy-cn-ide] 已按登录态快照恢复（切回免 OAuth）");
+            (true, path)
+        }
+        IdeWritePath::Plaintext => {
+            // 与刷新侧共用 credentials 写锁，并在锁内重读账号库校验本次快照未被刷新超越
+            // （对齐桌面端 write_back_credentials，issue #202）。
+            let _write_lock = crate::modules::auth_file::try_acquire_credential_write_lock()?;
+            verify_plaintext_snapshot_current(acc, account_id)?;
+            let session = build_session_json(acc);
+            eprintln!("[codebuddy-cn-ide] injecting secret…");
+            let path = inject_codebuddy_cn_secret(&session, Some(data_dir)).map_err(|err| {
+                if err.contains("Safe Storage") || err.contains("Keychain") {
+                    format!(
+                        "注入登录状态失败：{err}\n\n请先手动打开 CodeBuddy CN 并登录一次，确保 Keychain 中存在「CodeBuddy CN Safe Storage」条目后再试。"
+                    )
+                } else {
+                    err
+                }
+            })?;
+            // 观测基线：只记长度与摘要前缀，不写任何令牌明文（供排查注入的是哪一代）。
+            super::switch_watch::record_plaintext_injected(account_id, acc);
+            // 明文写回已成功：释放凭据锁后再落所有权（锁序：不得持 credentials.lock
+            // 期间取 credential-owner.lock）。账号库这份 family 从 shift 槽转给 ide 槽。
+            drop(_write_lock);
+            let _ = credential_owner::note_shift_family_transferred(
+                acc,
+                credential_owner::OwnerHolder::CodeBuddyIde,
+            );
+            (false, path)
+        }
+    };
 
     set_active_account_id(account_id)?;
 
     if restart {
         eprintln!("[codebuddy-cn-ide] launching CodeBuddy CN…");
         launch_codebuddy_cn()?;
+    }
+
+    // 切号后观测 + 自愈（仅 Plaintext + restart）：180 秒内发现登出信号时按 RT 刷新并重注，
+    // 续期被拒才标 needs_relogin 提醒重登；不阻塞切号返回、不自动关闭/重启 IDE。
+    if restart && matches!(write_path, IdeWritePath::Plaintext) {
+        super::switch_watch::spawn_post_switch_watch(
+            account_id,
+            get_str(acc, "uid").unwrap_or_default().as_str(),
+            data_dir,
+            now_ms(),
+        );
     }
 
     // 「最近切换」时间戳（issue #184）：secret 已注入、当前账号已记录、（按需）已重启，
@@ -395,6 +779,7 @@ pub(crate) fn inject_session_and_finish(
         "accountId": account_id,
         "dbPath": db_path.to_string_lossy(),
         "restarted": restart,
+        "renewalRestoredFromSnapshot": restored,
         "message": if restart {
             format!("已切换 CodeBuddy IDE 到 {} 并重启", account::account_display_name(acc))
         } else {

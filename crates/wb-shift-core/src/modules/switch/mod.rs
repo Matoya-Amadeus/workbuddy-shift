@@ -43,10 +43,14 @@ pub const SYNC_WITHOUT_RESTART_MESSAGE: &str =
 pub const ARCHIVE_WITHOUT_RESTART_MESSAGE: &str =
     "本次切换未重启 WorkBuddy（restart=false），已拒绝补齐归档请求；如需补齐请勾选重启切换";
 
+mod client_login;
 mod execute;
+mod ide_login;
 mod plan;
 
+pub use client_login::prepare_workbuddy_login;
 pub use execute::{switch_account, switch_account_with_tasks};
+pub use ide_login::prepare_codebuddy_ide_login;
 pub use plan::{recovery_blocking_detail, recovery_blocks_startup, recovery_report_json};
 
 #[cfg(test)]

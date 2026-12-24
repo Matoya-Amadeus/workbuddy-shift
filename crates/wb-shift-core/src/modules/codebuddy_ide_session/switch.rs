@@ -55,6 +55,26 @@ pub(super) fn switch_ide_with_copy(
 
     // 与对应档位的 `switch_account` 同序：先把「注定失败」的目标挡在关闭之前。
     let (_, data_dir) = flavor.validate_switch_target(account_id)?;
+    // owner 前置闸同序提前到关闭与复制之前（对齐桌面端）：被拦时不关 IDE、不复制会话。
+    let ide_flavor = match flavor {
+        IdeFlavor::Cn => crate::modules::vscode_cn_inject::CodeBuddyIdeFlavor::Cn,
+        IdeFlavor::Intl => crate::modules::vscode_cn_inject::CodeBuddyIdeFlavor::Intl,
+    };
+    let current_uid = flavor.active_uid();
+    crate::modules::codebuddy_cn_ide::precheck_ide_switch(
+        ide_flavor,
+        account_id,
+        &acc,
+        current_uid.as_deref(),
+        Some(&data_dir),
+    )?;
+    // 探活 + 陈旧先刷新（仅 CN、仅 Plaintext 路径）：被拒时在关闭 IDE 之前返回。
+    let acc = match flavor {
+        IdeFlavor::Cn => crate::modules::codebuddy_cn_ide::prepare_switch_target_before_close(
+            account_id, acc, restart, &data_dir,
+        )?,
+        IdeFlavor::Intl => acc,
+    };
 
     // This store is shared by domestic and international IDE variants. Serialize the
     // complete link/copy/sync sequence namespace-wide, in addition to the legacy variant gate.

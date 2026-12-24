@@ -6,6 +6,47 @@ use super::status::*;
 use super::switch::*;
 use super::*;
 
+/// 从账号库读取 refresh/access 时效的规范值：`(refreshExpiresAt_ms, expiresIn_s, refreshExpiresIn_s)`。
+///
+/// 与国内版 `codebuddy_cn_ide::session_link::auth_timing` 同口径：优先用账号库真实字段，
+/// 不再把 `refreshExpiresAt` / `refreshExpiresIn` 写死 0（IDE 会据此判定 refresh token 失效）。
+fn auth_timing(acc: &Value) -> (i64, i64, i64) {
+    let normalize = |v: i64| {
+        if v > 0 && v < 100_000_000_000 {
+            v.saturating_mul(1000)
+        } else {
+            v
+        }
+    };
+    let refresh_expires_at = acc
+        .get("refreshExpiresAt")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            acc.pointer("/auth_raw/refreshExpiresAt")
+                .and_then(Value::as_i64)
+        })
+        .map(normalize)
+        .or_else(|| {
+            let last = acc.get("refreshedAt").and_then(Value::as_i64)?;
+            let secs = acc
+                .pointer("/auth_raw/refreshExpiresIn")
+                .and_then(Value::as_i64)?;
+            Some(last.saturating_add(secs.saturating_mul(1000)))
+        })
+        .unwrap_or(0);
+    let expires_in = acc
+        .pointer("/auth_raw/expiresIn")
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+        .unwrap_or(2_419_200);
+    let refresh_expires_in = acc
+        .pointer("/auth_raw/refreshExpiresIn")
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+        .unwrap_or(2_591_999);
+    (refresh_expires_at, expires_in, refresh_expires_in)
+}
+
 /// 构造注入到 CN IDE 的会话 JSON（与 CN 客户端登录态写入结构一致）。
 pub fn build_session_json(acc: &Value) -> String {
     let uid = get_str(acc, "uid").unwrap_or_default();
@@ -24,6 +65,7 @@ pub fn build_session_json(acc: &Value) -> String {
     let access_token = get_str(acc, "access_token").unwrap_or_default();
     let token_type = get_str(acc, "token_type").unwrap_or_else(|| "Bearer".to_string());
     let expires_at = acc.get("expiresAt").and_then(|v| v.as_i64()).unwrap_or(0);
+    let (refresh_expires_at, expires_in, refresh_expires_in) = auth_timing(acc);
 
     json!({
         "id": "Tencent-Cloud.genie-ide",
@@ -49,9 +91,9 @@ pub fn build_session_json(acc: &Value) -> String {
             "tokenType": token_type,
             "domain": domain,
             "expiresAt": expires_at,
-            "expiresIn": expires_at,
-            "refreshExpiresIn": 0,
-            "refreshExpiresAt": 0,
+            "expiresIn": expires_in,
+            "refreshExpiresIn": refresh_expires_in,
+            "refreshExpiresAt": refresh_expires_at,
             "lastRefreshTime": now_ms(),
         }
     })

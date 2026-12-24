@@ -246,12 +246,15 @@ pub fn resolve_state_db_path_for(
     Ok(preferred)
 }
 
+mod auth_reset;
+pub(crate) mod handoff;
 mod inject;
 mod safestorage;
 /// 写入提交路径（快照 / 内容校验 / 失败回滚）单独成文件：会改动用户库的那一步要能
 /// 一眼看完，且 `inject.rs` 已接近长文件阈值（AGENTS 第 4 节）。
 mod write;
 
+pub use auth_reset::{existing_state_db_path_for, remove_auth_secret_rows_for};
 pub use inject::{
     has_secret_row_for, inject_codebuddy_cn_secret, inject_codebuddy_ide_secret, inject_secret_for,
     read_codebuddy_cn_secret, read_codebuddy_ide_secret, read_secret_for,

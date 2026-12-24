@@ -239,6 +239,35 @@ pub(crate) fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 某账号在新版会话库里是否存在任意行（**包括已删除 / 已归档**）。
+///
+/// 列表合并用它在「新版库已接管该账号」与「回退旧目录树」之间二选一：只剩已删/归档行也算接管，
+/// 否则旧目录树会把 IDE 里已删除、已归档的幽灵会话重新带回列表。库/表缺失、打开失败或 uid
+/// 非法时返回 `false`（回退旧树）。
+pub(super) fn account_has_rows(uid: &str) -> bool {
+    db_path().is_some_and(|path| account_has_rows_in(&path, uid))
+}
+
+/// 账号行存在性查询内核（库路径已解析），供单测注入临时库。
+pub(super) fn account_has_rows_in(path: &Path, uid: &str) -> bool {
+    if !is_safe_uid(uid) || !path.is_file() {
+        return false;
+    }
+    let Ok(conn) = open_read_only(path) else {
+        return false;
+    };
+    if !has_conversations_table(&conn) {
+        return false;
+    }
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM conversations WHERE user_id = ?1)",
+        params![uid],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|exists| exists != 0)
+    .unwrap_or(false)
+}
+
 /// 列出某账号（`conversations.user_id`）在新版会话库里的会话。
 ///
 /// 返回的行与旧库列表同形（`id` / `workspaceHash` / `title` / `updatedAt` / `type` /

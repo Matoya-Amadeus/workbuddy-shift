@@ -303,6 +303,11 @@ export function cardRenewalBadge(
   // 走到这里只剩 `official_client`：客户端手里有这份凭据，交接的条件仍是上面那三条
   // （客户端已退出 + live 就是它 + 明文可验证），提示文案由后端 recovery 给出。
   if (entry.owner === "official_client") {
+    // CodeBuddy IDE 持有：安全交接只认 WorkBuddy 桌面端认证文件，点了必然失败；恢复靠
+    // 切号（快照恢复）或重新登录，不提供安全交接按钮。
+    if (entry.holder === "codebuddy_ide") {
+      return { ...badge, action: null, actionLabel: null };
+    }
     return { ...badge, action: "claim", actionLabel: "尝试安全交接" };
   }
   // shift 但被代次/官方活跃等挡住：不能交接（凭据归 Shift），恢复动作以后端 recovery 为准。
@@ -403,18 +408,37 @@ export interface RenewalBannerModel {
  * 返回 null 表示快照尚未加载（调用方显示加载态）。计数全部来自后端 owner，
  * 不从账号字段推导；`allowed=false` 的账号数用于判断「迁移期是否还在」。
  */
+/**
+ * 顶部状态条只统计当前档位的账号（同一口径下账号卡片与待办队列本就只看当前档位）。
+ * 旧后端条目没有 `variant` 字段时退回全部账号，避免升级瞬间横幅误报「0 个账号」。
+ */
+function scopedBannerAccounts(
+  accounts: RenewalAccountOwnership[],
+  variant?: "cn" | "ai",
+): RenewalAccountOwnership[] {
+  if (!variant) return accounts;
+  const hasVariant = accounts.some(
+    (account) => account.variant !== undefined && account.variant !== null,
+  );
+  if (!hasVariant) return accounts;
+  return accounts.filter((account) => account.variant === variant);
+}
+
 export function renewalBannerModel(
   snapshot: RenewalOwnershipSnapshot | null,
   // actionable = `renewalActionQueue(...).length`：真正需要用户动手的账号数。
   // 为 0 时不得再写「点右侧『逐个处理』」——那个按钮只在 remaining > 0 时渲染。
   actionable = 0,
+  /** 当前档位：计数只统计该档位条目（不传 = 全部档位，兼容旧调用方）。 */
+  variant?: "cn" | "ai",
 ): RenewalBannerModel | null {
   if (!snapshot) return null;
+  const scoped = scopedBannerAccounts(snapshot.accounts, variant);
   const counts = new Map<RenewalOwner, number>();
-  for (const account of snapshot.accounts) {
+  for (const account of scoped) {
     counts.set(account.owner, (counts.get(account.owner) ?? 0) + 1);
   }
-  const blocked = snapshot.accounts.filter((account) => !account.allowed).length;
+  const blocked = scoped.filter((account) => !account.allowed).length;
   // 「官方客户端持有」是切号后的正常状态，不等于迁移期；迁移期只认 unknown。
   const migration = counts.get("unknown") ?? 0;
   const clientHeld = counts.get("official_client") ?? 0;
@@ -434,8 +458,8 @@ export function renewalBannerModel(
         "后台保活、立即续期、401 兜底、签到、积分、旅行、每日活跃、轮换、复核、CLI/WebUI 与启动任务" +
         "在本机都不会发出刷新令牌请求；切号与安全交接等凭据写回动作同样被禁止。普通查询在凭据可用时仍继续。",
       items:
-        snapshot.accounts.length > 0
-          ? [{ label: "本机只读、不续期的账号", count: snapshot.accounts.length }, ...items]
+        scoped.length > 0
+          ? [{ label: "本机只读、不续期的账号", count: scoped.length }, ...items]
           : items,
     };
   }
@@ -448,7 +472,7 @@ export function renewalBannerModel(
       tone: "danger",
       title:
         blocked === 0 && snapshot.inflightCount === 0
-          ? `续期主机已就绪：${snapshot.accounts.length} 个账号都由本机负责续期`
+          ? `续期主机已就绪：${scoped.length} 个账号都由本机负责续期`
           : blocked > 0
             ? `迁移期：${blocked} 个账号当前不会自动续期`
             : "有 1 次续期请求结果未知（上次进程中断）",
@@ -468,8 +492,8 @@ export function renewalBannerModel(
   const blockedHead = "被阻止的账号不会发出刷新令牌请求（0 次），也没有账号库写入。";
   const queueTail =
     "点右侧「逐个处理」可以按队列一个一个走完（每个账号只需登录一次），逐账号的恢复步骤见下方对应卡片。";
-  // 横幅计数是**全部档位**的，队列只含**当前档位**（`page.visibleAccounts`）：
-  // 两者不一致时（待处理的号在另一个 tab 里）只能说明「这个档位没有要动手的」。
+  // 横幅计数与待办队列同口径：都只含**当前档位**（`scoped` 已按 `variant` 过滤，
+  // 队列来自 `page.visibleAccounts`）；传入档位时两者一致。
   const idleTail =
     "当前这个档位没有需要你动手的账号（待处理的号可能在另一个档位），切过去后按钮才会出现。";
   // 迁移期只统计 unknown。队列仍可能为空（见上），所以正文要按队列分流。
@@ -516,7 +540,7 @@ export function renewalBannerModel(
   }
   return {
     tone: "success",
-    title: `续期主机已就绪：${snapshot.accounts.length} 个账号都由本机负责续期`,
+    title: `续期主机已就绪：${scoped.length} 个账号都由本机负责续期`,
     body:
       "本机是唯一续期主机。同一时刻请勿让另一台设备也设为负责续期，也不要在官方客户端里同时使用这些账号。",
     items,

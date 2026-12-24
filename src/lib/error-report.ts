@@ -95,10 +95,26 @@ export function reportError(
 }
 
 /**
+ * 浏览器布局观察器的良性警告：ResizeObserver 在一帧内收到大量尺寸变化时，浏览器会
+ * 上报 `ResizeObserver loop completed with undelivered notifications.`（或旧文案
+ * `ResizeObserver loop limit exceeded`）；布局在下一帧照常收敛，不影响功能。
+ *
+ * 这类警告既不是应用异常，也不应刷 error.log 与错误 toast（Chromium / WKWebView 都报）。
+ */
+export function isBenignBrowserWarning(message: string): boolean {
+  const text = message.trim();
+  return (
+    text.startsWith("ResizeObserver loop completed with undelivered notifications") ||
+    text.startsWith("ResizeObserver loop limit exceeded")
+  );
+}
+
+/**
  * 安装全局错误捕获：未捕获异常（`error`）与未处理的 Promise 拒绝（`unhandledrejection`）。
  *
  * 只处理「脚本错误」：资源加载失败（`<img>` / `<script>` 等）不带 message，交给浏览器
- * 默认行为，不计入错误日志。重复调用无副作用（入口只装一次）。
+ * 默认行为，不计入错误日志；ResizeObserver 循环警告是良性噪声，直接忽略。
+ * 重复调用无副作用（入口只装一次）。
  */
 export function installGlobalErrorHandlers(): void {
   if (installed) return;
@@ -106,6 +122,7 @@ export function installGlobalErrorHandlers(): void {
 
   window.addEventListener("error", (event) => {
     if (!event.message) return;
+    if (isBenignBrowserWarning(event.message)) return;
     const where = event.filename ? `${event.filename}:${event.lineno}:${event.colno}` : "";
     reportError("frontend_unhandled", event.message, {
       detail: [stackOf(event.error), where ? `来源: ${where}` : ""].filter(Boolean).join("\n"),

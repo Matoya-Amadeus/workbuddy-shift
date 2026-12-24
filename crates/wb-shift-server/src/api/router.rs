@@ -22,6 +22,14 @@ pub fn router(state: SharedState) -> Router {
         .route("/api/codebuddy-cli/switch", post(api_codebuddy_cli_switch))
         .route("/api/clients/open", post(api_open_client))
         .route(
+            "/api/clients/prepare-workbuddy-login",
+            post(api_prepare_workbuddy_login),
+        )
+        .route(
+            "/api/clients/prepare-codebuddy-ide-login",
+            post(api_prepare_codebuddy_ide_login),
+        )
+        .route(
             "/api/codebuddy-cn-ide/status",
             get(api_codebuddy_cn_ide_status),
         )

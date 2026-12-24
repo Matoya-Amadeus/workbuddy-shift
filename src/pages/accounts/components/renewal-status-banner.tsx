@@ -44,6 +44,7 @@ const TONE_ICON: Record<RenewalTone, ReactNode> = {
 export function RenewalStatusBanner({
   controller,
   guide,
+  variant,
 }: {
   controller: RenewalOwnershipController;
   /**
@@ -51,9 +52,11 @@ export function RenewalStatusBanner({
    * 不传（或 remaining 为 0）时本组件渲染与改动前逐字一致。
    */
   guide?: { remaining: number; open: boolean; onToggle: () => void };
+  /** 当前档位：状态条计数只统计本档位账号（与页面列表、待办队列同口径）。 */
+  variant?: "cn" | "ai";
 }) {
   const { snapshot, loading, error, refresh } = controller;
-  const model = renewalBannerModel(snapshot, guide?.remaining ?? 0);
+  const model = renewalBannerModel(snapshot, guide?.remaining ?? 0, variant);
   const settingsHref = "/settings#settings-renewal-role";
   // 演示 / 截图模式没有后端：整块状态条不渲染（避免显示成「读取失败」）。
   if (api.isDemoMode()) return null;

@@ -272,12 +272,35 @@ pub(super) fn merge_resources(
     resources
 }
 
+/// 官方 `get-user-resource-summary` 口径的余额投影。
+///
+/// 官方 IDE 的「积分余额」= Σ summary `Packages[*].CycleRemainCapacity`（`$pi`），
+/// 且 summary 的计入包码集合随套餐动态变化（实测：付费号不计体验版 008 的 500，免费号计入）。
+/// Shift 以它为准，否则与官方余额恒差 500。
+pub(super) struct BalanceBasis {
+    pub total_capacity: f64,
+    pub total_remaining: f64,
+    /// 有效口径签名：`"summary"` = 数值与旧明细求和口径存在可感知差异（快照按换口径处理，
+    /// 统计跨变点只换基线）；`"resources"` = 数值与旧公式一致（保持统计连续）。
+    pub basis: &'static str,
+}
+
+/// 新三端点路径的取数结果：展示用资源（已按 summary 计入集合过滤）+ 余额口径。
+pub(super) struct NormalizedResources {
+    pub resources: Vec<Value>,
+    /// `None` = summary 未提供（失败 / 空 `Packages`），余额回退明细求和。
+    pub balance: Option<BalanceBasis>,
+}
+
+/// 有效口径判定容差：差 ≤ 一分钱（显示最小单位的一半）视为同口径。
+const SUMMARY_BASIS_EPSILON: f64 = 0.005;
+
 pub(super) fn normalized_new_resources(
     summary_response: &Value,
     paid_response: &Value,
     free_response: &Value,
     now: i64,
-) -> Option<Vec<Value>> {
+) -> Option<NormalizedResources> {
     let summary_ok = is_success(summary_response) && has_resource_packages(summary_response);
     let paid_ok = is_success(paid_response) && has_resource_accounts(paid_response);
     let free_ok = is_success(free_response) && has_resource_accounts(free_response);
@@ -285,7 +308,7 @@ pub(super) fn normalized_new_resources(
         return None;
     }
 
-    let summary_resources = if summary_ok {
+    let summary_resources: Vec<Value> = if summary_ok {
         resource_packages(summary_response)
             .into_iter()
             .map(|resource| resource_summary(resource, now))
@@ -308,18 +331,94 @@ pub(super) fn normalized_new_resources(
                 .map(|resource| resource_summary(resource, now)),
         );
     }
-    Some(merge_resources(summary_resources, detail_resources))
+
+    // 官方 summary 是余额权威口径；只有它成功且**确有**计入包时才启用。空 `Packages`
+    // 视为未提供（`has_resource_packages` 对空数组也返回真，不能只靠它，否则会把明细
+    // 全过滤、余额打成 0）。
+    if !summary_ok || summary_resources.is_empty() {
+        return Some(NormalizedResources {
+            resources: merge_resources(summary_resources, detail_resources),
+            balance: None,
+        });
+    }
+
+    let package_code = |resource: &Value| {
+        first_value(resource, &["packageCode", "PackageCode"])
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    };
+    let accounted: HashSet<String> = summary_resources.iter().filter_map(package_code).collect();
+    // 旧公式结果（未过滤明细 + summary 补缺合并后的剩余合计）：用来判断「口径是否真的变了」。
+    // 必须与未过滤明细比——与过滤后比恒相等，会永远记成同口径、失去换口径保护。
+    let legacy_remaining: f64 =
+        merge_resources(summary_resources.clone(), detail_resources.clone())
+            .iter()
+            .filter_map(|resource| resource.get("remaining").and_then(Value::as_f64))
+            .sum();
+    // 明细只保留 summary 计入的包码：有码但不在集合里的包（如付费号不计的体验版 008）
+    // 不计入余额也不展示；无码的异常条目保留（无法归类，不误杀）。
+    detail_resources.retain(|resource| match package_code(resource) {
+        Some(code) => accounted.contains(&code),
+        None => true,
+    });
+    let total_remaining: f64 = summary_resources
+        .iter()
+        .filter_map(|resource| resource.get("remaining").and_then(Value::as_f64))
+        .sum();
+    let total_capacity: f64 = summary_resources
+        .iter()
+        .filter_map(|resource| resource.get("total").and_then(Value::as_f64))
+        .sum();
+    let basis = if (total_remaining - legacy_remaining).abs() <= SUMMARY_BASIS_EPSILON {
+        "resources"
+    } else {
+        "summary"
+    };
+    Some(NormalizedResources {
+        resources: merge_resources(summary_resources, detail_resources),
+        balance: Some(BalanceBasis {
+            total_capacity,
+            total_remaining,
+            basis,
+        }),
+    })
 }
 
 pub(super) fn credit_result(account: &Value, resources: Vec<Value>, now: i64) -> Value {
-    let total_remaining: f64 = resources
+    credit_result_with_balance(account, resources, None, now)
+}
+
+/// 新三端点路径的投影：余额/容量优先取官方 summary 口径，快照带有效口径签名。
+pub(super) fn credit_result_from_normalized(
+    account: &Value,
+    normalized: NormalizedResources,
+    now: i64,
+) -> Value {
+    credit_result_with_balance(account, normalized.resources, normalized.balance, now)
+}
+
+fn credit_result_with_balance(
+    account: &Value,
+    resources: Vec<Value>,
+    balance: Option<BalanceBasis>,
+    now: i64,
+) -> Value {
+    let summed_remaining: f64 = resources
         .iter()
         .filter_map(|resource| resource.get("remaining").and_then(|value| value.as_f64()))
         .sum();
-    let total_capacity: f64 = resources
+    let summed_capacity: f64 = resources
         .iter()
         .filter_map(|resource| resource.get("total").and_then(|value| value.as_f64()))
         .sum();
+    let (total_remaining, total_capacity, basis) = match balance {
+        Some(balance) => (
+            balance.total_remaining,
+            balance.total_capacity,
+            balance.basis,
+        ),
+        None => (summed_remaining, summed_capacity, "resources"),
+    };
     let soonest_expire_at = resources
         .iter()
         .filter(|resource| {
@@ -374,6 +473,7 @@ pub(super) fn credit_result(account: &Value, resources: Vec<Value>, now: i64) ->
             total_capacity,
             total_remaining,
             variant_of(account),
+            basis,
         );
     }
 

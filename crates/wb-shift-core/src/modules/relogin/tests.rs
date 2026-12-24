@@ -477,3 +477,5 @@ fn empty_target_id_is_rejected_before_any_io() {
         "读不到账号库时也不得凭空创建文件（load 失败按空列表处理，写回才会落盘）"
     );
 }
+
+mod ide_sync;

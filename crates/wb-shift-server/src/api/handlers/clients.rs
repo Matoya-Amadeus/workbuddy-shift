@@ -52,6 +52,36 @@ pub(crate) async fn api_open_client(Json(body): Json<OpenClientRequest>) -> Resp
     }
 }
 
+/// POST /api/clients/prepare-workbuddy-login —— 保存当前 WorkBuddy 登录态快照并打开登录页。
+pub(crate) async fn api_prepare_workbuddy_login(
+    Json(body): Json<PrepareWorkbuddyLoginRequest>,
+) -> Response {
+    let result = tokio::task::spawn_blocking(move || {
+        wb_shift_core::modules::switch::prepare_workbuddy_login(&body.account_id)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(error.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// POST /api/clients/prepare-codebuddy-ide-login —— 保存当前 IDE 快照并打开登录页。
+pub(crate) async fn api_prepare_codebuddy_ide_login(
+    Json(body): Json<PrepareCodebuddyIdeLoginRequest>,
+) -> Response {
+    let result = tokio::task::spawn_blocking(move || {
+        wb_shift_core::modules::switch::prepare_codebuddy_ide_login(&body.account_id)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(error.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
 pub(crate) async fn api_codebuddy_cn_ide_switch(Json(body): Json<Value>) -> Response {
     let account_id = body
         .get("accountId")
