@@ -19,6 +19,33 @@
     }
 
     #[test]
+    fn legacy_renamed_tool_helper_is_not_treated_as_current() {
+        // 上一代工具留在同一路径的 helper：也按 activeAccountId 选择，
+        // 但读取的是它自己的旧账号库，必须按迁移处理。
+        let legacy = "const accountsFile = path.join(os.homedir(), \".legacy-switch\", \"accounts.json\");\n\
+                      function resolveIndex(state, accounts) { const id = state.activeAccountId; }\n";
+        assert!(!helper_source_supports_account_ids(legacy));
+        assert!(!helper_source_is_current(legacy));
+
+        assert!(helper_source_is_current(STANDARD_HELPER));
+        assert!(helper_source_supports_account_ids(STANDARD_HELPER));
+        // Windows 上写入的 CRLF 副本仍视为当前版本（先把 STANDARD_HELPER 自身归一为 LF，
+        // 否则在 autocrlf=true 检出时 `.replace('\n', "\r\n")` 会把已有 CRLF 变成 `\r\r\n`）。
+        let lf = STANDARD_HELPER.replace("\r\n", "\n");
+        assert!(helper_source_is_current(&lf.replace('\n', "\r\n")));
+        assert!(helper_source_is_current(&lf.replace('\n', "\r")));
+
+        let test_dir = helper_test_dir();
+        fs::create_dir_all(&test_dir).unwrap();
+        let helper_file = test_dir.join("helper.cjs");
+        fs::write(&helper_file, legacy).unwrap();
+        assert!(!helper_file_is_current(&helper_file));
+        fs::write(&helper_file, STANDARD_HELPER).unwrap();
+        assert!(helper_file_is_current(&helper_file));
+        fs::remove_dir_all(test_dir).unwrap();
+    }
+
+    #[test]
     fn helper_validation_errors_never_include_stdout_or_token() {
         let secret = "SECRET_ACCESS_TOKEN";
         let error =
