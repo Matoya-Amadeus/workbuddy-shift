@@ -199,7 +199,10 @@ cargo test -p wb-shift-core --lib -- r10_sample_meta_rewrite_diff_rate -- --igno
    `workbuddy-shift-dev`，可用 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 覆盖；密钥路径可用
    `WORKBUDDY_SHIFT_UPDATER_KEY` 覆盖）；CI 用仓库 secrets。`pnpm run build:app`（debug）
    在密钥缺失时自动跳过 updater 签名产物（`bundle.createUpdaterArtifacts=false`），
-   只构建本地 `.app`；`pnpm run build:app:release` 仍强制要求私钥，缺失直接失败。
+   只构建本地 `.app`。`pnpm run build:app:release` 优先用生产私钥；缺失时若存在本地开发
+   密钥 `~/.workbuddy-shift/workbuddy-shift-updater.dev.key`（+ `.pub`，可用
+   `WORKBUDDY_SHIFT_UPDATER_DEV_KEY` 覆盖），则用开发密钥签名并临时 `--config` 覆盖
+   `plugins.updater.pubkey`（只用于本地验证，正式发布仍必须走 CI secrets；两者都没有则失败）。
 5. 本机 macOS 打包：`pnpm run build:app(:release)`（`scripts/fix-app.sh` 用 glob 定位
    真实 `.app`，不再写死名字）。
 6. 手动生成更新清单（本地/离线排查用）：
