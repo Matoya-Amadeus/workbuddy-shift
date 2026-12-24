@@ -32,10 +32,20 @@ pub(super) fn app_for_scheme(scheme: &str) -> Option<(&'static str, &'static str
     Some(match scheme {
         "workbuddy-ai" => ("WorkBuddy AI.app", "com.workbuddy.workbuddy-ai"),
         "workbuddy" => ("WorkBuddy.app", "com.tencent.workbuddy.mac"),
-        "codebuddy" => ("CodeBuddy.app", "com.tencent.codebuddy"),
-        "codebuddycn" => ("CodeBuddy CN.app", "com.tencent.codebuddycn"),
+        "codebuddy" => ("WorkBuddy Code.app", "com.tencent.codebuddy"),
+        "codebuddycn" => ("WorkBuddy Code CN.app", "com.tencent.codebuddycn"),
         _ => return None,
     })
+}
+/// 5.x 更名前的旧 bundle 目录名。用户只装了旧版（或新旧并存）时，
+/// `open.rs` 找不到新 bundle 目录还要回落到旧目录再试 `-a`，最后才用 bundle id。
+#[cfg(target_os = "macos")]
+pub(super) fn legacy_app_name(app: &str) -> Option<&'static str> {
+    match app {
+        "WorkBuddy Code.app" => Some("CodeBuddy.app"),
+        "WorkBuddy Code CN.app" => Some("CodeBuddy CN.app"),
+        _ => None,
+    }
 }
 /// The app to activate for a bare `scheme://file` link, when the scheme has one.
 /// VS Code is not here: `vscode://file/...` is handled by VS Code's URL handler,
@@ -277,6 +287,39 @@ mod tests {
             assert!(session_target(retired).is_err(), "{retired} 必须被拒绝");
         }
     }
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn codebuddy_app_names_follow_5x_rename_with_legacy_fallback() {
+        assert_eq!(
+            app_for_scheme("codebuddy"),
+            Some(("WorkBuddy Code.app", "com.tencent.codebuddy"))
+        );
+        assert_eq!(
+            app_for_scheme("codebuddycn"),
+            Some(("WorkBuddy Code CN.app", "com.tencent.codebuddycn"))
+        );
+        assert_eq!(
+            app_for_scheme("codebuddy").map(|(_, bundle)| bundle),
+            Some("com.tencent.codebuddy")
+        );
+        assert_eq!(
+            app_for_scheme("codebuddycn").map(|(_, bundle)| bundle),
+            Some("com.tencent.codebuddycn")
+        );
+        // 旧安装只剩旧名 .app 时，open.rs 先试新名再回落旧目录，最后才 open -b。
+        assert_eq!(legacy_app_name("WorkBuddy Code.app"), Some("CodeBuddy.app"));
+        assert_eq!(
+            legacy_app_name("WorkBuddy Code CN.app"),
+            Some("CodeBuddy CN.app")
+        );
+        assert_eq!(legacy_app_name("CodeBuddy CN.app"), None);
+        assert_eq!(legacy_app_name("WorkBuddy.app"), None);
+        assert_ne!(
+            legacy_app_name("WorkBuddy Code CN.app"),
+            Some("CodeBuddy.app")
+        );
+    }
+
     #[test]
     fn workbuddy_editions_use_distinct_url_schemes() {
         let domestic = link("workbuddy://chat/abc");

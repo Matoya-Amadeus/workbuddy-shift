@@ -23,6 +23,10 @@ pub(super) fn linux_cmdline_is_codebuddy_cn(cmdline: &str) -> bool {
     cmdline.contains("CodeBuddy CN")
         || lower.contains("codebuddy-cn")
         || lower.contains("codebuddycn")
+        // 5.1 更名后的国内版：WorkBuddy Code CN（空格 / 连字符 / 连写）。
+        || lower.contains("workbuddy code cn")
+        || lower.contains("workbuddy-code-cn")
+        || lower.contains("workbuddycodecn")
         // deb 包把二进制装成 buddycn（/usr/share/buddycn/buddycn），
         // 只认 codebuddy-* 会漏掉这种打包方式。
         || lower.contains("buddycn")
@@ -40,7 +44,10 @@ pub(super) fn linux_exe_name_matches_cn(name: &str) -> bool {
         .filter(|c| c.is_ascii_alphanumeric())
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    normalized.starts_with("codebuddycn") || normalized.starts_with("buddycn")
+    normalized.starts_with("codebuddycn")
+        || normalized.starts_with("buddycn")
+        // 5.1 更名后的国内版主程序：WorkBuddy Code CN（normalize 后 workbuddycodecn）。
+        || normalized.starts_with("workbuddycodecn")
 }
 
 #[cfg_attr(
@@ -120,7 +127,13 @@ pub(super) fn kill_linux_pids(pids: &[u32], signal: &str) {
 
 /// Linux 可执行文件名候选（按顺序在 PATH 里查找）。
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub(super) const LINUX_CN_EXE_NAMES: &[&str] = &["buddycn", "codebuddy-cn", "codebuddycn"];
+pub(super) const LINUX_CN_EXE_NAMES: &[&str] = &[
+    "buddycn",
+    "codebuddy-cn",
+    "codebuddycn",
+    "workbuddy-code-cn",
+    "workbuddycodecn",
+];
 
 /// Linux: 按 XDG 规则列出 applications 目录（用户级在前，用户条目可覆盖系统条目）。
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -222,9 +235,13 @@ pub(super) fn linux_cn_exe_from_desktop_entry(path: &Path) -> Option<PathBuf> {
     // 非本地化 `Name=` 才算数：本地化条目与主条目指向同一个程序。
     let name = name?;
     let is_cn_name = name.eq_ignore_ascii_case("CodeBuddy CN")
+        || name.eq_ignore_ascii_case("WorkBuddy Code CN")
         || stem.starts_with("buddycn")
         || stem.starts_with("codebuddy-cn")
-        || stem.starts_with("codebuddycn");
+        || stem.starts_with("codebuddycn")
+        || stem.starts_with("workbuddy code cn")
+        || stem.starts_with("workbuddy-code-cn")
+        || stem.starts_with("workbuddycodecn");
     if !is_cn_name {
         return None;
     }
@@ -305,6 +322,9 @@ pub(super) fn linux_cn_exe_candidates() -> Vec<PathBuf> {
             "/usr/local/bin/codebuddy-cn",
             "/opt/codebuddy-cn/codebuddy-cn",
             "/opt/buddycn/buddycn",
+            "/usr/bin/workbuddy-code-cn",
+            "/usr/local/bin/workbuddy-code-cn",
+            "/opt/workbuddy-code-cn/workbuddy-code-cn",
         ]
         .iter()
         .map(PathBuf::from),

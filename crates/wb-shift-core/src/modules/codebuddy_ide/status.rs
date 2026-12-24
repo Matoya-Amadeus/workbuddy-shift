@@ -20,14 +20,24 @@ pub(super) fn linux_cmdline_is_codebuddy_ide(cmdline: &str) -> bool {
     if lower.contains("crashpad") || lower.contains("--type=") {
         return false;
     }
+    // 国内版一律归 codebuddy_cn_ide：`CodeBuddy CN` 与 5.1 更名后的 `WorkBuddy Code CN`。
     if cmdline.contains("CodeBuddy CN")
         || lower.contains("codebuddy-cn")
         || lower.contains("codebuddycn")
-        || lower.contains("workbuddy")
+        || lower.contains("workbuddy code cn")
+        || lower.contains("workbuddy-code-cn")
+        || lower.contains("workbuddycodecn")
     {
         return false;
     }
-    cmdline.contains("CodeBuddy") || lower.contains("codebuddy")
+    // 5.1 更名后的国际版 `WorkBuddy Code`；其它 WorkBuddy 桌面进程（不含 code）仍不算 IDE。
+    let is_workbuddy_code = lower.contains("workbuddy code")
+        || lower.contains("workbuddy-code")
+        || lower.contains("workbuddycode");
+    if lower.contains("workbuddy") && !is_workbuddy_code {
+        return false;
+    }
+    is_workbuddy_code || cmdline.contains("CodeBuddy") || lower.contains("codebuddy")
 }
 
 #[cfg_attr(
@@ -43,11 +53,19 @@ pub(super) fn linux_exe_is_codebuddy_ide(exe: &Path) -> bool {
     let lower = name.to_ascii_lowercase();
     if lower.contains("codebuddy-cn")
         || lower.contains("codebuddycn")
-        || lower.contains("workbuddy")
+        || lower.contains("workbuddy code cn")
+        || lower.contains("workbuddy-code-cn")
+        || lower.contains("workbuddycodecn")
     {
         return false;
     }
-    name.eq_ignore_ascii_case("codebuddy") || is_codebuddy_ide_image_name(name)
+    // 5.1 更名后的主程序：允许 `WorkBuddy Code` / `WorkBuddy Code.exe`（含连字符写法）。
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    let is_workbuddy_code = matches!(stem, "workbuddy code" | "workbuddy-code" | "workbuddycode");
+    if lower.contains("workbuddy") && !is_workbuddy_code {
+        return false;
+    }
+    is_workbuddy_code || name.eq_ignore_ascii_case("codebuddy") || is_codebuddy_ide_image_name(name)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -113,6 +131,17 @@ pub(super) fn kill_linux_pids(pids: &[u32], signal: &str) {
     let _ = run_cmd("kill", &args, 10);
 }
 
+/// Linux 上国际版 IDE 的静态可执行文件候选（按顺序；含 5.1 更名后的 `workbuddy-code`）。
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+pub(super) const LINUX_IDE_EXE_CANDIDATES: &[&str] = &[
+    "/usr/bin/codebuddy",
+    "/usr/local/bin/codebuddy",
+    "/opt/codebuddy/codebuddy",
+    "/usr/bin/workbuddy-code",
+    "/usr/local/bin/workbuddy-code",
+    "/opt/workbuddy-code/workbuddy-code",
+];
+
 /// 解析 CodeBuddy 应用路径（macOS: .app bundle；Windows: exe）。
 pub fn codebuddy_ide_app_path() -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
@@ -131,12 +160,7 @@ pub fn codebuddy_ide_app_path() -> Option<PathBuf> {
             }
             clear_codebuddy_ide_app_cache();
         }
-        let candidates = [
-            "/usr/bin/codebuddy",
-            "/usr/local/bin/codebuddy",
-            "/opt/codebuddy/codebuddy",
-        ];
-        for p in candidates {
+        for p in LINUX_IDE_EXE_CANDIDATES {
             let path = PathBuf::from(p);
             if path.is_file() {
                 persist_ide_app_cache(&path);

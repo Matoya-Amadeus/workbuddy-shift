@@ -31,9 +31,9 @@ export interface ClientPathRow {
 export const CLIENT_PATH_ROWS: ClientPathRow[] = [
   { slot: "workbuddyCn", label: "WorkBuddy 国内版", expectedName: "WorkBuddy.exe" },
   { slot: "workbuddyAi", label: "WorkBuddy 国际版", expectedName: "WorkBuddyAI.exe" },
-  { slot: "codebuddyIde", label: "CodeBuddy IDE", expectedName: "CodeBuddy.exe" },
+  { slot: "codebuddyIde", label: "CodeBuddy IDE", expectedName: "WorkBuddy Code.exe" },
   // 国内版 IDE 两种真实形态并存，主名取带 CN 的那个（另一个由后端校验放行）。
-  { slot: "codebuddyIdeCn", label: "CodeBuddy IDE 国内版", expectedName: "CodeBuddy CN.exe" },
+  { slot: "codebuddyIdeCn", label: "CodeBuddy IDE 国内版", expectedName: "WorkBuddy Code CN.exe" },
 ];
 
 /** 某一行的 DOM id：账号页的「选择安装位置」按钮就是跳到这里。 */
@@ -71,6 +71,25 @@ export function clientPathSlotFor(
     case "codebuddy-cli":
       return null;
   }
+}
+
+/** 目录末段（去掉前后空白与尾部分隔符，按 `/` 与 `\` 中靠后的那个切分）。 */
+function directoryLeaf(directory: string): string {
+  const trimmed = directory.trim().replace(/[\\/]+$/, "");
+  const index = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return (index >= 0 ? trimmed.slice(index + 1) : trimmed).trim();
+}
+
+/**
+ * 「选择安装目录」时该拼的程序名：5.x 更名后主程序名变了，但旧版安装目录仍叫
+ * `CodeBuddy` / `CodeBuddy CN`，里面的程序还是旧名。只有目录末段恰好是旧目录名
+ * （大小写不敏感）时才沿用旧名，其余目录一律用该行当前主名。
+ */
+export function expectedExeNameForDirectory(row: ClientPathRow, directory: string): string {
+  const leaf = directoryLeaf(directory).toLowerCase();
+  if (row.slot === "codebuddyIde" && leaf === "codebuddy") return "CodeBuddy.exe";
+  if (row.slot === "codebuddyIdeCn" && leaf === "codebuddy cn") return "CodeBuddy CN.exe";
+  return row.expectedName;
 }
 
 /**

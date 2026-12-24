@@ -157,6 +157,31 @@
     }
 
     #[test]
+    fn linux_ide_app_path_candidates_cover_old_and_renamed_exe() {
+        for old in [
+            "/usr/bin/codebuddy",
+            "/usr/local/bin/codebuddy",
+            "/opt/codebuddy/codebuddy",
+        ] {
+            assert!(LINUX_IDE_EXE_CANDIDATES.contains(&old), "缺少旧候选 {old}");
+        }
+        for new in [
+            "/usr/bin/workbuddy-code",
+            "/usr/local/bin/workbuddy-code",
+            "/opt/workbuddy-code/workbuddy-code",
+        ] {
+            assert!(LINUX_IDE_EXE_CANDIDATES.contains(&new), "缺少新候选 {new}");
+        }
+        assert_eq!(LINUX_IDE_EXE_CANDIDATES.len(), 6);
+        for candidate in LINUX_IDE_EXE_CANDIDATES {
+            assert!(
+                linux_exe_is_codebuddy_ide(Path::new(candidate)),
+                "{candidate} 未被国际版谓词接受"
+            );
+        }
+    }
+
+    #[test]
     fn linux_cmdline_matcher_accepts_intl_not_cn_or_switcher() {
         assert!(linux_cmdline_is_codebuddy_ide(
             "/opt/codebuddy/codebuddy --foo"
@@ -173,6 +198,58 @@
         assert!(!linux_exe_is_codebuddy_ide(Path::new(
             "/usr/bin/codebuddy-cn"
         )));
+    }
+
+    #[test]
+    fn linux_matchers_accept_workbuddy_code_but_not_cn_or_plain_workbuddy() {
+        // 5.1 更名后的国际版主进程：WorkBuddy Code（路径含空格或连字符均可）。
+        assert!(linux_cmdline_is_codebuddy_ide(
+            "/opt/WorkBuddy Code/workbuddy-code --foo=1"
+        ));
+        assert!(linux_cmdline_is_codebuddy_ide(
+            "/usr/bin/workbuddy-code --no-sandbox"
+        ));
+        assert!(linux_exe_is_codebuddy_ide(Path::new(
+            "/opt/WorkBuddy Code/WorkBuddy Code"
+        )));
+        assert!(linux_exe_is_codebuddy_ide(Path::new(
+            "/opt/WorkBuddy Code/WorkBuddy Code.exe"
+        )));
+        assert!(linux_exe_is_codebuddy_ide(Path::new(
+            "/usr/bin/workbuddy-code"
+        )));
+        // 国内版（WorkBuddy Code CN / CodeBuddy CN）只归 CN，不是国际版。
+        for line in [
+            "/opt/WorkBuddy Code CN/workbuddy-code-cn",
+            "/opt/workbuddy-code-cn/workbuddy-code-cn --foo",
+            "/usr/bin/workbuddycodecn",
+        ] {
+            assert!(!linux_cmdline_is_codebuddy_ide(line), "{line}");
+        }
+        for name in [
+            "/opt/WorkBuddy Code CN/WorkBuddy Code CN",
+            "/opt/WorkBuddy Code CN/WorkBuddy Code CN.exe",
+            "/usr/bin/workbuddy-code-cn",
+            "/usr/bin/workbuddycodecn",
+        ] {
+            assert!(!linux_exe_is_codebuddy_ide(Path::new(name)), "{name}");
+        }
+        // Shift 自身与其它 WorkBuddy 桌面进程（不含 code）都不能认成 IDE。
+        for line in [
+            "/opt/workbuddy-shift/workbuddy-shift-desktop",
+            "/opt/WorkBuddy/workbuddy --enable-logging",
+            "/usr/bin/workbuddy",
+            "/opt/WorkBuddy/WorkBuddy.exe",
+        ] {
+            assert!(!linux_cmdline_is_codebuddy_ide(line), "{line}");
+        }
+        for name in [
+            "/opt/WorkBuddy/workbuddy",
+            "/opt/WorkBuddy/WorkBuddy.exe",
+            "/usr/bin/workbuddy-shift",
+        ] {
+            assert!(!linux_exe_is_codebuddy_ide(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

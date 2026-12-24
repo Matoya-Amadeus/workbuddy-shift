@@ -11,7 +11,12 @@ use std::time::{Duration, Instant};
 pub fn host_bundles(kind: &str) -> &'static [&'static str] {
     match kind {
         "workbuddy" => &["WorkBuddy.app", "WorkBuddy AI.app"],
-        "codebuddy-ide" => &["CodeBuddy.app", "CodeBuddy CN.app"],
+        "codebuddy-ide" => &[
+            "WorkBuddy Code.app",
+            "WorkBuddy Code CN.app",
+            "CodeBuddy.app",
+            "CodeBuddy CN.app",
+        ],
         // The VS Code family shares the plugin hook payload client=vscode; any
         // one live member keeps that host kind alive.
         "vscode" => &[
@@ -377,5 +382,32 @@ mod tests {
             text(&hub.sessions["codebuddy-ide:ide"]["status"]),
             "aborted"
         );
+    }
+
+    #[test]
+    fn codebuddy_ide_bundles_cover_renamed_apps_and_ignore_helpers() {
+        let bundles = host_bundles("codebuddy-ide");
+        for line in [
+            "/Applications/WorkBuddy Code.app/Contents/MacOS/WorkBuddy Code",
+            "/Applications/WorkBuddy Code CN.app/Contents/MacOS/WorkBuddy Code CN",
+            "/Applications/CodeBuddy.app/Contents/MacOS/CodeBuddy",
+            "/Applications/CodeBuddy CN.app/Contents/MacOS/CodeBuddy CN",
+        ] {
+            assert!(match_host(line, bundles), "{line}");
+        }
+        // Helper / crashpad 不在 Contents/MacOS 下，不能当成主进程。
+        for line in [
+            "/Applications/WorkBuddy Code.app/Contents/Frameworks/WorkBuddy Code Helper.app/Contents/MacOS/WorkBuddy Code Helper",
+            "/Applications/WorkBuddy Code CN.app/Contents/Frameworks/CodeBuddy CN Helper (Renderer).app/Contents/MacOS/CodeBuddy CN Helper (Renderer)",
+            "/Applications/WorkBuddy Code.app/Contents/Frameworks/CodeBuddy Framework.framework/Helpers/CodeBuddy Helper",
+            "/Applications/WorkBuddy Code.app/Contents/Frameworks/crashpad_handler",
+        ] {
+            assert!(!match_host(line, bundles), "{line}");
+        }
+        // 其它 WorkBuddy 应用不属于 IDE 宿主的 bundle 名单。
+        assert!(!match_host(
+            "/Applications/WorkBuddy.app/Contents/MacOS/WorkBuddy",
+            bundles
+        ));
     }
 }

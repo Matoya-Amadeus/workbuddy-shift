@@ -6,7 +6,9 @@ import {
   clientPathRowId,
   clientPathSettingsHref,
   clientPathSlotFor,
+  expectedExeNameForDirectory,
   installerPathFromDirectory,
+  type ClientPathRow,
 } from "./client-paths";
 
 /**
@@ -28,6 +30,19 @@ describe("客户端路径：行表与锚点", () => {
     expect(new Set(labels).size).toBe(labels.length);
     // 每行都要有主程序名（「选择文件夹」用它拼路径）。
     for (const row of CLIENT_PATH_ROWS) expect(row.expectedName.endsWith(".exe")).toBe(true);
+  });
+
+  it("5.x 更名后两行 IDE 主程序名更新，其余两行不变", () => {
+    const expected: Record<string, string> = {
+      workbuddyCn: "WorkBuddy.exe",
+      workbuddyAi: "WorkBuddyAI.exe",
+      codebuddyIde: "WorkBuddy Code.exe",
+      codebuddyIdeCn: "WorkBuddy Code CN.exe",
+    };
+    expect(CLIENT_PATH_ROWS).toHaveLength(Object.keys(expected).length);
+    for (const row of CLIENT_PATH_ROWS) {
+      expect(row.expectedName).toBe(expected[row.slot]);
+    }
   });
 
   it("行锚点与整卡锚点各不相同，深链能落到具体一行", () => {
@@ -93,5 +108,70 @@ describe("「选择文件夹」→ 程序路径", () => {
   it("空目录 / 空程序名不造出半截路径", () => {
     expect(installerPathFromDirectory("   ", "WorkBuddy.exe", "\\")).toBe("");
     expect(installerPathFromDirectory("D:\\Tools", "  ", "\\")).toBe("D:\\Tools");
+  });
+});
+
+describe("选择目录 → 是否沿用旧版程序名", () => {
+  const row = (slot: string): ClientPathRow => {
+    const found = CLIENT_PATH_ROWS.find((item) => item.slot === slot);
+    if (!found) throw new Error(`missing client path row: ${slot}`);
+    return found;
+  };
+
+  it("国际版：只有旧目录 CodeBuddy 用旧名，其余用新名", () => {
+    const ide = row("codebuddyIde");
+    expect(expectedExeNameForDirectory(ide, "D:\\Programs\\CodeBuddy")).toBe("CodeBuddy.exe");
+    expect(expectedExeNameForDirectory(ide, "D:\\Programs\\CodeBuddy\\")).toBe("CodeBuddy.exe");
+    expect(expectedExeNameForDirectory(ide, "  D:\\Programs\\codebuddy  ")).toBe("CodeBuddy.exe");
+    expect(expectedExeNameForDirectory(ide, "/Applications/CodeBuddy/")).toBe("CodeBuddy.exe");
+    expect(expectedExeNameForDirectory(ide, "D:/Programs/CodeBuddy")).toBe("CodeBuddy.exe");
+    // 新目录（含更名后的 WorkBuddy Code）与自定义目录都用新名。
+    expect(expectedExeNameForDirectory(ide, "D:\\Programs\\WorkBuddy Code")).toBe(
+      "WorkBuddy Code.exe",
+    );
+    expect(expectedExeNameForDirectory(ide, "D:\\MyTools\\IDE")).toBe("WorkBuddy Code.exe");
+  });
+
+  it("国内版：只有旧目录 CodeBuddy CN 用旧名，其余用新名", () => {
+    const ideCn = row("codebuddyIdeCn");
+    expect(expectedExeNameForDirectory(ideCn, "D:\\Programs\\CodeBuddy CN")).toBe("CodeBuddy CN.exe");
+    expect(expectedExeNameForDirectory(ideCn, "C:\\Program Files\\codebuddy cn\\")).toBe(
+      "CodeBuddy CN.exe",
+    );
+    expect(expectedExeNameForDirectory(ideCn, "  /opt/CodeBuddy CN/  ")).toBe("CodeBuddy CN.exe");
+    // 新目录、国际旧目录与自定义目录都用新名。
+    expect(expectedExeNameForDirectory(ideCn, "D:\\Programs\\WorkBuddy Code CN")).toBe(
+      "WorkBuddy Code CN.exe",
+    );
+    expect(expectedExeNameForDirectory(ideCn, "D:\\Programs\\CodeBuddy")).toBe(
+      "WorkBuddy Code CN.exe",
+    );
+    expect(expectedExeNameForDirectory(ideCn, "D:\\Custom")).toBe("WorkBuddy Code CN.exe");
+  });
+
+  it("其它两行永远用该行主名，不受目录名影响", () => {
+    expect(expectedExeNameForDirectory(row("workbuddyCn"), "D:\\CodeBuddy")).toBe("WorkBuddy.exe");
+    expect(expectedExeNameForDirectory(row("workbuddyAi"), "D:\\CodeBuddy CN")).toBe(
+      "WorkBuddyAI.exe",
+    );
+  });
+
+  it("搭配 installerPathFromDirectory：旧目录拼出旧程序名，新目录拼出新名", () => {
+    const oldDir = "D:\\Programs\\CodeBuddy";
+    expect(
+      installerPathFromDirectory(
+        oldDir,
+        expectedExeNameForDirectory(row("codebuddyIde"), oldDir),
+        "\\",
+      ),
+    ).toBe("D:\\Programs\\CodeBuddy\\CodeBuddy.exe");
+    const newDir = "D:\\Programs\\WorkBuddy Code";
+    expect(
+      installerPathFromDirectory(
+        newDir,
+        expectedExeNameForDirectory(row("codebuddyIde"), newDir),
+        "\\",
+      ),
+    ).toBe("D:\\Programs\\WorkBuddy Code\\WorkBuddy Code.exe");
   });
 });

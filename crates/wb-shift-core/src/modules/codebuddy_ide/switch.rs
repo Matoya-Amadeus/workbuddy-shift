@@ -232,7 +232,7 @@ pub(super) fn validate_macos_ide_startup(app: &Path) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 pub(super) fn launch_codebuddy_ide_macos() -> Result<(), String> {
     let app = macos_ide_app_path_resolved().ok_or_else(|| {
-        "未找到 CodeBuddy 应用（尝试路径: /Applications/CodeBuddy.app）。请先手动打开一次 CodeBuddy 后重试。".to_string()
+        "未找到 CodeBuddy 应用（尝试路径: /Applications/WorkBuddy Code.app 或 /Applications/CodeBuddy.app）。请先手动打开一次 CodeBuddy 后重试。".to_string()
     })?;
     if !process::is_app_bundle(&app) {
         return Err(format!(
@@ -306,7 +306,7 @@ pub fn launch_codebuddy_ide() -> Result<(), String> {
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let exe = codebuddy_ide_app_path().ok_or_else(|| {
-            "未找到 CodeBuddy 可执行文件（尝试路径: /usr/bin/codebuddy）。请先手动打开一次。"
+            "未找到 CodeBuddy 可执行文件（尝试路径: /usr/bin/codebuddy、/usr/local/bin/codebuddy、/opt/codebuddy/codebuddy、/usr/bin/workbuddy-code、/usr/local/bin/workbuddy-code、/opt/workbuddy-code/workbuddy-code）。请先手动打开一次。"
                 .to_string()
         })?;
         process::cmd_builder(&exe)

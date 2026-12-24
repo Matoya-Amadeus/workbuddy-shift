@@ -165,6 +165,40 @@
     }
 
     #[test]
+    fn linux_matchers_accept_workbuddy_code_cn_not_international() {
+        for line in [
+            "/opt/WorkBuddy Code CN/workbuddy-code-cn --foo",
+            "/opt/workbuddy-code-cn/workbuddy-code-cn",
+            "/usr/bin/WorkBuddy Code CN",
+            "/usr/bin/workbuddycodecn",
+        ] {
+            assert!(linux_cmdline_is_codebuddy_cn(line), "{line}");
+        }
+        for name in [
+            "/opt/WorkBuddy Code CN/WorkBuddy Code CN",
+            "/opt/WorkBuddy Code CN/WorkBuddy Code CN.exe",
+            "/usr/bin/workbuddy-code-cn",
+            "/usr/bin/workbuddycodecn",
+        ] {
+            assert!(linux_exe_is_codebuddy_cn(Path::new(name)), "{name}");
+        }
+        // 5.1 国际版（WorkBuddy Code）不得落进 CN。
+        for line in [
+            "/opt/WorkBuddy Code/workbuddy-code --foo",
+            "/usr/bin/workbuddy-code --no-sandbox",
+        ] {
+            assert!(!linux_cmdline_is_codebuddy_cn(line), "{line}");
+        }
+        for name in [
+            "/opt/WorkBuddy Code/WorkBuddy Code",
+            "/opt/WorkBuddy Code/WorkBuddy Code.exe",
+            "/usr/bin/workbuddy-code",
+        ] {
+            assert!(!linux_exe_is_codebuddy_cn(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
     fn linux_exe_matcher_accepts_real_package_names() {
         // deb 包（/usr/share/buddycn/buddycn）与 AppImage 命名都要认。
         assert!(linux_exe_is_codebuddy_cn(Path::new(
@@ -253,6 +287,42 @@
             &format!("{} %U", exe.display()),
         );
         assert_eq!(linux_cn_exe_from_desktop_entry(&own), None);
+
+        // 5.1 更名后的国内版条目：Name=WorkBuddy Code CN / stem workbuddy-code-cn
+        let renamed_by_name = write(
+            "workbuddy-code-cn.desktop",
+            "WorkBuddy Code CN",
+            &format!("{} %F", exe.display()),
+        );
+        assert_eq!(
+            linux_cn_exe_from_desktop_entry(&renamed_by_name),
+            Some(exe.clone())
+        );
+        let renamed_by_stem = write(
+            "workbuddycodecn.desktop",
+            "WorkBuddy Code CN Launcher",
+            &format!("{} %F", exe.display()),
+        );
+        assert_eq!(
+            linux_cn_exe_from_desktop_entry(&renamed_by_stem),
+            Some(exe.clone())
+        );
+        let renamed_exe = write(
+            "workbuddy-code-cn.desktop",
+            "WorkBuddy Code CN Launcher",
+            &format!("{} %F", exe.display()),
+        );
+        assert_eq!(
+            linux_cn_exe_from_desktop_entry(&renamed_exe),
+            Some(exe.clone())
+        );
+        // 国际版 5.1 条目（2.0 文件 stem 与 Name 都是 WorkBuddy Code，无 CN）不算 CN
+        let intl_renamed = write(
+            "workbuddy-code.desktop",
+            "WorkBuddy Code",
+            &format!("{} %U", exe.display()),
+        );
+        assert_eq!(linux_cn_exe_from_desktop_entry(&intl_renamed), None);
 
         std::fs::remove_dir_all(dir).unwrap();
     }

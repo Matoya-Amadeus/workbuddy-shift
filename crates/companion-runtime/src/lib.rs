@@ -40,11 +40,17 @@ fn rpc_agent(command: &str, payload: &Value) -> ureq::Agent {
 /// CodeBuddy CN must be matched before CodeBuddy: `codebuddy` is a prefix of `codebuddycn`.
 pub fn codebuddy_edition_from_text(text: &str) -> Option<&'static str> {
     let lower = text.to_ascii_lowercase();
-    if lower.contains("codebuddycn") || text.contains("CodeBuddy CN") {
+    if lower.contains("codebuddycn")
+        || text.contains("CodeBuddy CN")
+        || text.contains("/WorkBuddy Code CN.app")
+        || text.contains("\\WorkBuddy Code CN.app")
+    {
         Some("domestic")
     } else if lower.contains("com.tencent.codebuddy")
         || text.contains("/CodeBuddy.app")
         || text.contains("\\CodeBuddy.app")
+        || text.contains("/WorkBuddy Code.app")
+        || text.contains("\\WorkBuddy Code.app")
         || text.contains("Application Support/CodeBuddy/")
         || text.contains("Application Support\\CodeBuddy\\")
     {
@@ -280,5 +286,38 @@ mod tests {
             Some("international")
         );
         assert_eq!(codebuddy_edition_from_text("unrelated"), None);
+    }
+
+    #[test]
+    fn codebuddy_host_text_recognises_renamed_5x_bundles() {
+        assert_eq!(
+            codebuddy_edition_from_text(
+                "/Applications/WorkBuddy Code CN.app/Contents/MacOS/WorkBuddy Code CN"
+            ),
+            Some("domestic")
+        );
+        assert_eq!(
+            codebuddy_edition_from_text(
+                r"C:\Users\a\Applications\WorkBuddy Code CN.app\Contents\MacOS\WorkBuddy Code CN"
+            ),
+            Some("domestic")
+        );
+        assert_eq!(
+            codebuddy_edition_from_text(
+                "/Applications/WorkBuddy Code.app/Contents/MacOS/WorkBuddy Code"
+            ),
+            Some("international")
+        );
+        assert_eq!(
+            codebuddy_edition_from_text(
+                r"C:\Users\a\Applications\WorkBuddy Code.app\Contents\MacOS\WorkBuddy Code"
+            ),
+            Some("international")
+        );
+        // 更名后的国内版 bundle 不能掉进国际版分支。
+        assert_ne!(
+            codebuddy_edition_from_text("/Applications/WorkBuddy Code CN.app/Contents/MacOS/x"),
+            Some("international")
+        );
     }
 }

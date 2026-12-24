@@ -7,6 +7,7 @@ import { CardContent } from "@/components/ui/card";
 import * as api from "@/lib/api";
 import {
   CLIENT_PATH_ROWS,
+  expectedExeNameForDirectory,
   installerPathFromDirectory,
   type ClientPathRow,
 } from "@/lib/client-paths";
@@ -153,9 +154,10 @@ export function ClientPathsCard() {
         const picked = await api.openDirectoryDialog({ title: `选择 ${row.label} 的安装目录` });
         if (!picked) return;
         // 目录对话框只给目录：拼上该客户端的程序名再交给 core 校验（规则在 core 一处）。
+        // 旧版安装目录（CodeBuddy / CodeBuddy CN）里仍是旧程序名，交给 helper 判定。
         const path = installerPathFromDirectory(
           picked,
-          row.expectedName,
+          expectedExeNameForDirectory(row, picked),
           api.desktopPlatform() === "macos" ? "/" : "\\",
         );
         await submit(row, path, false);

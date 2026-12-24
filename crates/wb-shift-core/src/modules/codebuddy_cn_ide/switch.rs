@@ -234,7 +234,7 @@ pub(super) fn validate_macos_cn_startup(app: &Path) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 pub(super) fn launch_codebuddy_cn_macos() -> Result<(), String> {
     let app = macos_cn_app_path_resolved().ok_or_else(|| {
-        "未找到 CodeBuddy CN 应用（尝试路径: /Applications/CodeBuddy CN.app）。请先手动打开一次 CodeBuddy CN 后重试。".to_string()
+        "未找到 CodeBuddy CN 应用（尝试路径: /Applications/WorkBuddy Code CN.app 或 /Applications/CodeBuddy CN.app）。请先手动打开一次 CodeBuddy CN 后重试。".to_string()
     })?;
     if !process::is_app_bundle(&app) {
         return Err(format!(

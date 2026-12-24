@@ -4,7 +4,7 @@ use super::url::SessionTarget;
 use std::process::Command;
 
 #[cfg(target_os = "macos")]
-use super::url::{app_for_scheme, VSCODE_BUNDLE};
+use super::url::{app_for_scheme, legacy_app_name, VSCODE_BUNDLE};
 #[cfg(target_os = "macos")]
 use super::vscode_bucket::{resolve_vscode_folder, vscode_history_roots};
 #[cfg(target_os = "macos")]
@@ -82,8 +82,12 @@ pub(super) fn open_session_target(target: SessionTarget) -> Result<(), String> {
             let mut command = Command::new("/usr/bin/open");
             if let Some((app, bundle)) = app_for_scheme(target.scheme()) {
                 // URL scheme registration can be missing even while the app
-                // is installed/running. Deliver the deep link to the app itself.
-                if let Some(path) = installed_app_path(app) {
+                // is installed/running. Deliver the deep link to the app itself;
+                // 5.x renamed the bundles, so fall back to the legacy app dir
+                // before falling back to the unchanged bundle id.
+                if let Some(path) = installed_app_path(app)
+                    .or_else(|| legacy_app_name(app).and_then(installed_app_path))
+                {
                     command.arg("-a").arg(path);
                 } else {
                     command.args(["-b", bundle]);
