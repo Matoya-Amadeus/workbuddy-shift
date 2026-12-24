@@ -103,7 +103,7 @@ describe("createUpdateCheckController 的超时兜底", () => {
       expect(sink.busy).toEqual([true, false]);
       expect(sink.kinds()).toEqual(["timeout"]);
       expect(sink.outcomes[0]).toMatchObject({ kind: "timeout" });
-      expect((sink.outcomes[0] as { description: string }).description).toContain("20 秒");
+      expect((sink.outcomes[0] as { description: string }).description).toContain("26 秒");
 
       // 请求仍挂起也不会反复提示（兜底一轮只报一次）。
       await vi.advanceTimersByTimeAsync(CHECK_BUSY_TIMEOUT_MS * 3);
