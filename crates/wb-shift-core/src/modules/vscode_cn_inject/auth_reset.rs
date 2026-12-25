@@ -8,19 +8,38 @@
 //! `secret://` 行原样保留；`state.vscdb` 文件本身与表结构不动，IDE 重启后显示登录页。
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use super::inject::{is_missing_table_error, open_state_db};
+use super::inject::{is_missing_table_error, open_state_db_with_timeout};
 use super::safestorage::find_existing_state_db_path;
 use super::*;
 
 /// 官方 IDE 旧版登录态 key（`main.js::getLegacyStorageKey` / `Tpi`），一并清理以防残留。
 const LEGACY_AUTH_SECRET_KEY: &str = r#"secret://{"extensionId":"tencent-cloud.coding-copilot","key":"Tencent-Cloud.coding-copilot.new.accessToken"}"#;
 
-/// 删除登录行碰到锁冲突时的总尝试次数与退避（与 `inject.rs` 的写库重试同量级）。
-/// `open_state_db` 单次已带 5s `busy_timeout`；这里再按整轮重试兜底偶尔超过 5s 的释放窗口。
-const REMOVE_AUTH_ATTEMPTS: u32 = 3;
-const REMOVE_AUTH_RETRY_BACKOFF: Duration = Duration::from_millis(300);
+/// 删除登录行碰到 SQLite 锁冲突时的短重试策略。
+///
+/// 整段都在 `prepare_codebuddy_ide_login` 的 `credentials.lock` 锁内执行，**不能**复用
+/// `inject.rs` 写库用的 5s `busy_timeout` + 多轮重试（最坏约 16s）：那段时间里其它账号
+/// 的保活刷新 / 切号写回会抢不到 `credentials.lock` 直接失败。评审约束：单次连接
+/// `busy_timeout` ≤ 500ms、整轮总等待（含语句等待与退避）≤ ~1.5s。
+#[derive(Clone, Copy)]
+struct RemoveAuthBusyPolicy {
+    /// 单次连接 `busy_timeout` 上限；实际值还会被剩余预算截断。
+    busy_timeout: Duration,
+    /// 两次尝试之间的固定退避。
+    backoff: Duration,
+    /// 从第一次尝试开始计算的总等待预算（含语句等待），到点即放弃并返回 busy 错误。
+    budget: Duration,
+}
+
+/// 生产策略：单次语句最多等 250ms、退避 120ms、总预算 1.2s（含语句等待），
+/// 最坏持锁窗口约 1.2s + 一次调度开销，远小于原来的 ~16s。
+const REMOVE_AUTH_POLICY: RemoveAuthBusyPolicy = RemoveAuthBusyPolicy {
+    busy_timeout: Duration::from_millis(250),
+    backoff: Duration::from_millis(120),
+    budget: Duration::from_millis(1200),
+};
 
 /// 只读定位现有 `state.vscdb`（不创建目录/文件）；不存在返回 `None`。
 pub fn existing_state_db_path_for(
@@ -37,26 +56,53 @@ pub fn existing_state_db_path_for(
 /// 删除指定 IDE 目标的登录 secret 行（等价官方 `revokeServerSession: false` 本地登出）。
 ///
 /// 返回实际存在的被删 key 列表；DB / 表 / 行不存在时返回空列表（幂等）。
-/// 遇到 `SQLITE_BUSY` / `SQLITE_LOCKED` 做有界重试；调用方仍应先关闭 IDE。
+/// 遇到 `SQLITE_BUSY` / `SQLITE_LOCKED` 只在短预算内重试（见 [`REMOVE_AUTH_POLICY`]），
+/// 避免长时间占着调用方的 `credentials.lock`；调用方仍应先关闭 IDE。
 pub fn remove_auth_secret_rows_for(
     target: &VscodeSafeStorageTarget,
     user_data_dir: Option<&Path>,
 ) -> Result<Vec<String>, String> {
+    remove_auth_secret_rows_with_policy(target, user_data_dir, REMOVE_AUTH_POLICY)
+}
+
+fn remove_auth_secret_rows_with_policy(
+    target: &VscodeSafeStorageTarget,
+    user_data_dir: Option<&Path>,
+    policy: RemoveAuthBusyPolicy,
+) -> Result<Vec<String>, String> {
+    let started = Instant::now();
+    let mut attempts: u32 = 0;
     let mut last_error = String::new();
-    for attempt in 0..REMOVE_AUTH_ATTEMPTS {
-        match remove_auth_secret_rows_once(target, user_data_dir) {
+    loop {
+        let remaining = policy.budget.saturating_sub(started.elapsed());
+        if attempts > 0 && remaining.is_zero() {
+            return Err(budget_exhausted(&last_error, policy.budget, attempts));
+        }
+        // 剩余预算不足时把本次 busy_timeout 截短，保证总等待不超过预算。
+        let timeout = policy.busy_timeout.min(remaining);
+        attempts += 1;
+        match remove_auth_secret_rows_once(target, user_data_dir, timeout) {
             Ok(keys) => return Ok(keys),
             Err(error) => {
-                if attempt + 1 < REMOVE_AUTH_ATTEMPTS && is_busy_error(&error) {
-                    last_error = error;
-                    std::thread::sleep(REMOVE_AUTH_RETRY_BACKOFF);
-                    continue;
+                if !is_busy_error(&error) {
+                    return Err(error);
                 }
-                return Err(error);
+                last_error = error;
+                let remaining = policy.budget.saturating_sub(started.elapsed());
+                if remaining.is_zero() || remaining < policy.backoff {
+                    return Err(budget_exhausted(&last_error, policy.budget, attempts));
+                }
+                std::thread::sleep(policy.backoff.min(remaining));
             }
         }
     }
-    Err(format!("{last_error}（已重试 {REMOVE_AUTH_ATTEMPTS} 次）"))
+}
+
+fn budget_exhausted(last_error: &str, budget: Duration, attempts: u32) -> String {
+    format!(
+        "{last_error}（state.vscdb 被占用，等待预算 {}ms 用尽，共尝试 {attempts} 次）",
+        budget.as_millis()
+    )
 }
 
 fn is_busy_error(message: &str) -> bool {
@@ -70,11 +116,12 @@ fn is_busy_error(message: &str) -> bool {
 fn remove_auth_secret_rows_once(
     target: &VscodeSafeStorageTarget,
     user_data_dir: Option<&Path>,
+    busy_timeout: Duration,
 ) -> Result<Vec<String>, String> {
     let Some(db_path) = existing_state_db_path_for(target, user_data_dir) else {
         return Ok(Vec::new());
     };
-    let conn = open_state_db(&db_path, false)
+    let conn = open_state_db_with_timeout(&db_path, false, busy_timeout)
         .map_err(|error| format!("打开 state.vscdb 失败：{error}"))?;
     let current_key = secret_storage_item_key_for(target);
     let keys = [current_key.as_str(), LEGACY_AUTH_SECRET_KEY];
@@ -229,5 +276,103 @@ mod tests {
             "查询 state.vscdb 失败：no such table: ItemTable"
         ));
         assert!(!is_busy_error("删除 IDE 登录态失败：disk I/O error"));
+    }
+
+    /// 在另一条连接上持有 `state.vscdb` 独占锁 `hold` 时长后释放。
+    fn hold_exclusive_lock(db: &Path, hold: Duration) -> std::thread::JoinHandle<()> {
+        let db = db.to_path_buf();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let conn = rusqlite::Connection::open(&db).expect("打开占用连接");
+            conn.execute_batch("BEGIN EXCLUSIVE").expect("取得独占锁");
+            ready_tx.send(()).expect("通知持锁成功");
+            std::thread::sleep(hold);
+            let _ = conn.execute_batch("ROLLBACK");
+        });
+        ready_rx.recv().expect("等待占用方持锁");
+        handle
+    }
+
+    /// 生产重试策略必须满足评审约束：单次 busy_timeout ≤ 500ms、总预算 ≤ 1.5s
+    /// （原实现 3×5s + 2×300ms ≈ 16s 会把其它账号的刷新/写回挡在 `credentials.lock` 外）。
+    #[test]
+    fn remove_auth_busy_policy_is_short_enough_for_credentials_lock() {
+        assert!(REMOVE_AUTH_POLICY.busy_timeout <= Duration::from_millis(500));
+        assert!(REMOVE_AUTH_POLICY.budget <= Duration::from_millis(1500));
+    }
+
+    /// SQLite busy 场景：短占用时重试仍能成功；长期占用时在预算内放弃且不让持锁方久等。
+    #[tokio::test]
+    async fn remove_auth_secret_rows_retries_brief_busy_and_gives_up_within_budget() {
+        let _env = crate::modules::TEST_ENV_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!(
+            "wb-ide-auth-reset-busy-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let previous_home = std::env::var_os(HOME_ENV_VAR);
+        std::env::set_var(HOME_ENV_VAR, &root);
+        let db = resolve_state_db_path_for(&CODEBUDDY_CN_TARGET, Some(&root)).expect("库路径");
+        {
+            let conn = rusqlite::Connection::open(&db).expect("打开库");
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT)",
+                [],
+            )
+            .expect("建表");
+        }
+        let auth_key = secret_storage_item_key_for(&CODEBUDDY_CN_TARGET);
+        insert(&db, &auth_key, "auth-row");
+
+        // 场景一：另一连接短暂独占 ~250ms，生产策略在预算内重试成功且总等待受限。
+        let holder = hold_exclusive_lock(&db, Duration::from_millis(250));
+        let started = Instant::now();
+        let removed = remove_auth_secret_rows_for(&CODEBUDDY_CN_TARGET, Some(&root))
+            .expect("短 busy 应重试成功");
+        let elapsed = started.elapsed();
+        holder.join().expect("占用线程正常退出");
+        assert_eq!(removed, vec![auth_key.clone()]);
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "busy 重试总等待必须有界（<1.5s），实际 {elapsed:?}"
+        );
+
+        // 场景二：锁长期不释放 → 在预算内放弃并报 busy（用小策略缩短用例耗时）。
+        {
+            let holder = rusqlite::Connection::open(&db).expect("占用连接");
+            holder.execute_batch("BEGIN EXCLUSIVE").expect("取得独占锁");
+            let short = RemoveAuthBusyPolicy {
+                busy_timeout: Duration::from_millis(60),
+                backoff: Duration::from_millis(40),
+                budget: Duration::from_millis(300),
+            };
+            let started = Instant::now();
+            let error =
+                remove_auth_secret_rows_with_policy(&CODEBUDDY_CN_TARGET, Some(&root), short)
+                    .expect_err("长期占用必须在预算内失败");
+            let elapsed = started.elapsed();
+            assert!(is_busy_error(&error), "{error}");
+            assert!(
+                error.contains("等待预算") || error.contains("database is locked"),
+                "错误应说明 busy 与预算：{error}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(900),
+                "放弃等待必须有界（预算 300ms），实际 {elapsed:?}"
+            );
+            let _ = holder.execute_batch("ROLLBACK");
+        }
+        // 锁释放后仍能正常删除（证明场景二只是预算用尽，不是数据被破坏）。
+        assert!(
+            remove_auth_secret_rows_for(&CODEBUDDY_CN_TARGET, Some(&root))
+                .expect("释放锁后应成功")
+                .is_empty(),
+            "场景一已删除 auth 行"
+        );
+
+        match previous_home {
+            Some(value) => std::env::set_var(HOME_ENV_VAR, value),
+            None => std::env::remove_var(HOME_ENV_VAR),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

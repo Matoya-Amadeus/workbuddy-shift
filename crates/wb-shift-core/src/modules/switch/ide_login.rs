@@ -295,7 +295,8 @@ pub fn prepare_codebuddy_ide_login(account_id: &str) -> Result<Value, String> {
 
     // 备份 state.vscdb(+wal/shm)，只删登录 secret 行（不吊销服务端会话）。
     // credentials.lock 只覆盖「备份 + 删行」短临界区，锁内不取其它锁；SQLite busy 重试
-    // 上限由 remove_auth_secret_rows_for 控制（3 次），不长时间持锁。
+    // 上限由 remove_auth_secret_rows_for 的短预算策略控制（单次 busy_timeout ≤ 250ms、
+    // 总等待 ≤ 1.2s），不会长时间持锁挡住其它账号的刷新/写回。
     let stamp = format!(
         "ide-login-{}-{}-{}",
         flavor_label(flavor),
