@@ -112,7 +112,7 @@ pub(super) struct IndexLiveness {
     judge: LivenessJudge,
     /// 新版会话库的存活判定（生产固定为 `codebuddy_ide_session::member_liveness`；
     /// 单测可注入，避免用例去读真实 `~/.codebuddy` —— AGENTS.md 第 8 节）。
-    db_member: fn(&str) -> DbMemberLiveness,
+    db_member: fn(&str, &str) -> DbMemberLiveness,
 }
 
 /// 按客户端与其数据根构造判定器；缺任一项（数据根 / 索引规格）返回 `None`。
@@ -133,7 +133,7 @@ impl IndexLiveness {
     #[cfg(test)]
     pub(super) fn with_db_member(
         mut self,
-        db_member: fn(&str) -> DbMemberLiveness,
+        db_member: fn(&str, &str) -> DbMemberLiveness,
     ) -> IndexLiveness {
         self.db_member = db_member;
         self
@@ -156,6 +156,8 @@ impl IndexLiveness {
             let db_state = self.member_db_liveness(group, uid);
             match db_state {
                 DbMemberLiveness::Alive => return GroupLiveness::Alive,
+                // 新库有正向失效证据：该成员不得回退旧索引（旧树没有删除/归档状态）。
+                DbMemberLiveness::Gone => continue,
                 DbMemberLiveness::Uncertain => {
                     unknown.get_or_insert_with(|| {
                         (uid.to_string(), UnknownCause::DbContentUnconfirmed)
@@ -184,7 +186,7 @@ impl IndexLiveness {
     /// 该账号的代表成员在新版会话库里是否**确认存活**。
     fn member_db_liveness(&self, group: &LinkGroup, uid: &str) -> DbMemberLiveness {
         session_link::representative_member(group, uid)
-            .map(|member| (self.db_member)(&member.session_id))
+            .map(|member| (self.db_member)(&member.session_id, uid))
             .unwrap_or(DbMemberLiveness::Absent)
     }
 }
