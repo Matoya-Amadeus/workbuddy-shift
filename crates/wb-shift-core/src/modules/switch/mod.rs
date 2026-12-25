@@ -45,6 +45,7 @@ pub const ARCHIVE_WITHOUT_RESTART_MESSAGE: &str =
 
 mod client_login;
 mod execute;
+mod ide_legacy_auth;
 mod ide_login;
 mod plan;
 

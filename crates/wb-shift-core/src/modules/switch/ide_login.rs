@@ -1,19 +1,17 @@
 //! 「在 CodeBuddy IDE 中登录该账号」的登录前准备（切号被拦后的恢复辅助入口）。
 //!
-//! 与 [`super::client_login::prepare_workbuddy_login`] 同构，但官方 IDE 的本地登录态
-//! 存在 `state.vscdb` 的 `ItemTable` 中：
-//! 1. 若 IDE 当前 live 已是目标账号 → 只打开/聚焦，不动登录态；
-//! 2. 关闭 IDE；
-//! 3. 备份 `state.vscdb`（含 `-wal` / `-shm`），只删 1–2 条 auth secret 行（等价官方
-//!    `revokeServerSession: false` 本地登出：不吊销服务端会话）；
-//! 4. 重新启动 IDE —— 无登录态 → 登录页；任一步失败恢复备份、尽量重开 IDE 并如实报告。
+//! 官方 IDE 本地登录态有两处：`state.vscdb` 的 secret 行，与扩展宿主在
+//! `CodeBuddyExtension/Data/Public/auth/` 写的 `Tencent-Cloud.genie-ide*.info` 文件
+//! （只删 secret 行时扩展宿主启动后会从该文件把会话写回，IDE 不会停在登录页，见
+//! [`super::ide_legacy_auth`]）。流程：目标已是 live → 只打开；否则关 IDE → 备份
+//! `state.vscdb(+wal/shm)`、移开扩展宿主登录态文件、只删 1–2 条 auth secret 行 →
+//! 重开 IDE 进入登录页；任一步失败恢复备份、尽量重开并如实报告。
 //!
-//! 范围说明：本模块**不**保存 IDE 登录态快照（原 #130 的 `cnide-*` 明文快照属于
-//! owner v2 交接体系，见 #143），也不登记所有权槽位；目标是「本地登出后打开登录页
-//! 扫码一次」的辅助工具，不是免登，且不新增明文 refresh token 文件。
+//! 不保存 IDE 登录态快照（原 `cnide-*` 明文快照属 owner v2 交接体系，见 #143），
+//! 不登记所有权槽位，不吊销服务端会话，不是免登切号。
 //!
 //! 依据：CodeBuddy CN `main.js::AuthMainService.logout` 只 `storageService.remove`
-//! 当前/旧 key，`revokeServerSession` 默认 false；`getStorageKey()` 与 Shift 的
+//! 当前/旧 key（`revokeServerSession` 默认 false）；`getStorageKey()` 与 Shift 的
 //! `secret_storage_item_key_for` 同格式。
 
 use std::path::{Path, PathBuf};
@@ -24,6 +22,8 @@ use crate::modules::variant::WbVariant;
 use crate::modules::{
     account, auth_file, codebuddy_cn_ide, codebuddy_ide, config, vscode_cn_inject,
 };
+
+use super::ide_legacy_auth::archive_legacy_ide_auth_files;
 
 /// 当前 IDE 登录态 uid（CN / 国际版各自探测）。
 fn active_ide_uid(flavor: vscode_cn_inject::CodeBuddyIdeFlavor) -> Option<String> {
@@ -198,11 +198,30 @@ fn append_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// 失败回滚：恢复备份（失败如实报告）→ 若 IDE 之前正在运行则尝试重开。
+/// 备份位置描述：整库备份副本 + 已移开的 IDE 扩展宿主登录态文件备份。
+fn backup_location(backup: &StateDbBackup, moved: &[(PathBuf, PathBuf)]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let db_location = backup.location();
+    if !db_location.is_empty() {
+        parts.push(db_location);
+    }
+    for (_, dest) in moved {
+        parts.push(dest.display().to_string());
+    }
+    if parts.is_empty() {
+        backup.backup_dir.display().to_string()
+    } else {
+        parts.join("、")
+    }
+}
+
+/// 失败回滚：恢复备份（整库副本 + 移开的登录态文件，失败如实报告）→ 若 IDE 之前正在
+/// 运行则尝试重开。
 ///
 /// 返回拼好的用户可见错误：原始失败原因 + 回滚结果 + 重开结果；绝不把失败说成成功。
 fn rollback_and_describe(
     backup: &StateDbBackup,
+    moved: &[(PathBuf, PathBuf)],
     flavor: vscode_cn_inject::CodeBuddyIdeFlavor,
     was_running: bool,
     original: String,
@@ -210,7 +229,16 @@ fn rollback_and_describe(
     let mut message = original;
     // 回滚也要在 credentials.lock 内完成；锁内不再取其它锁。
     let restore = match auth_file::try_acquire_credential_write_lock() {
-        Ok(_credential_lock) => backup.restore(),
+        Ok(_credential_lock) => {
+            let db_restore = backup.restore();
+            let files_restore = super::client_login::restore_archived(moved);
+            match (db_restore, files_restore) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(error), Ok(())) => Err(error),
+                (Ok(()), Err(error)) => Err(error),
+                (Err(db_error), Err(files_error)) => Err(format!("{db_error}；{files_error}")),
+            }
+        }
         Err(lock_error) => Err(format!("无法获取凭据写入锁：{lock_error}")),
     };
     match restore {
@@ -219,11 +247,12 @@ fn rollback_and_describe(
             // 回滚成功后备份副本已无保留价值（备份自身的副本）；清理失败不掩盖主错误，
             // 残留文件由存储管理页「登录态备份」分类兜底清理（前缀已登记）。
             let _ = backup.discard();
+            let _ = super::client_login::discard_archived(moved);
         }
         Err(error) => {
             message.push_str(&format!(
                 "；且恢复原登录态失败：{error}（备份仍保留在 {}）",
-                backup.location()
+                backup_location(backup, moved)
             ));
         }
     }
@@ -267,6 +296,7 @@ pub fn prepare_codebuddy_ide_login(account_id: &str) -> Result<Value, String> {
             "variant": variant.as_str(),
             "previousAccount": "",
             "previousSnapshotSaved": false,
+            "movedAuthFiles": 0,
             "removedSecretRows": 0,
             "backupCleaned": true,
         }));
@@ -293,10 +323,10 @@ pub fn prepare_codebuddy_ide_login(account_id: &str) -> Result<Value, String> {
         close_ide(flavor)?;
     }
 
-    // 备份 state.vscdb(+wal/shm)，只删登录 secret 行（不吊销服务端会话）。
-    // credentials.lock 只覆盖「备份 + 删行」短临界区，锁内不取其它锁；SQLite busy 重试
-    // 上限由 remove_auth_secret_rows_for 的短预算策略控制（单次 busy_timeout ≤ 250ms、
-    // 总等待 ≤ 1.2s），不会长时间持锁挡住其它账号的刷新/写回。
+    // 备份 state.vscdb(+wal/shm)、移开扩展宿主登录态文件、只删登录 secret 行
+    // （不吊销服务端会话）。credentials.lock 只覆盖这三步的短临界区，锁内不取其它锁；
+    // SQLite busy 重试上限由 remove_auth_secret_rows_for 的短预算策略控制（单次
+    // busy_timeout ≤ 250ms、总等待 ≤ 1.2s），不会长时间持锁挡住其它账号的刷新/写回。
     let stamp = format!(
         "ide-login-{}-{}-{}",
         flavor_label(flavor),
@@ -305,25 +335,29 @@ pub fn prepare_codebuddy_ide_login(account_id: &str) -> Result<Value, String> {
     );
     let backup_dir = config::store_dir().join("backups");
     let db = vscode_cn_inject::existing_state_db_path_for(flavor.target(), None);
-    let (backup, removed_result) = match auth_file::try_acquire_credential_write_lock() {
+    let locked = match auth_file::try_acquire_credential_write_lock() {
         Ok(_credential_lock) => match StateDbBackup::create(db.as_deref(), &backup_dir, &stamp) {
-            Ok(backup) => {
-                let removed = vscode_cn_inject::remove_auth_secret_rows_for(flavor.target(), None);
-                (backup, removed)
-            }
-            Err(error) => {
-                let reopen = if was_running {
-                    match launch_ide(flavor) {
-                        Ok(()) => "；已重新打开 IDE",
-                        Err(_) => "；且重新打开 IDE 失败",
-                    }
-                } else {
-                    ""
-                };
-                return Err(format!("{error}{reopen}"));
-            }
+            Ok(backup) => match archive_legacy_ide_auth_files(flavor, &backup_dir, &stamp) {
+                Ok(moved) => {
+                    let removed =
+                        vscode_cn_inject::remove_auth_secret_rows_for(flavor.target(), None);
+                    Ok((backup, moved, removed))
+                }
+                Err(error) => {
+                    // 文件移动失败时 archive 已回滚已移动部分；原库未改动，DB 备份副本清掉即可。
+                    let _ = backup.discard();
+                    Err(error)
+                }
+            },
+            Err(error) => Err(error),
         },
-        Err(lock_error) => {
+        Err(lock_error) => Err(format!(
+            "无法获取凭据写入锁，未改动 IDE 登录态（{lock_error}）"
+        )),
+    };
+    let (backup, moved, removed_result) = match locked {
+        Ok(value) => value,
+        Err(error) => {
             let reopen = if was_running {
                 match launch_ide(flavor) {
                     Ok(()) => "；已重新打开 IDE",
@@ -332,9 +366,7 @@ pub fn prepare_codebuddy_ide_login(account_id: &str) -> Result<Value, String> {
             } else {
                 ""
             };
-            return Err(format!(
-                "无法获取凭据写入锁，未改动 IDE 登录态（{lock_error}）{reopen}"
-            ));
+            return Err(format!("{error}{reopen}"));
         }
     };
     let removed = match removed_result {
@@ -342,6 +374,7 @@ pub fn prepare_codebuddy_ide_login(account_id: &str) -> Result<Value, String> {
         Err(error) => {
             return Err(rollback_and_describe(
                 &backup,
+                &moved,
                 flavor,
                 was_running,
                 format!("删除 IDE 本地登录态失败：{error}"),
@@ -349,18 +382,23 @@ pub fn prepare_codebuddy_ide_login(account_id: &str) -> Result<Value, String> {
         }
     };
 
-    // 启动 IDE —— 无登录态 → 登录页；启动失败恢复备份并重开 IDE（如实报告）。
+    // 启动 IDE —— 无登录态 → 登录页；启动失败恢复备份（整库副本 + 移开的登录态文件）
+    // 并重开 IDE（如实报告）。
     if let Err(error) = launch_ide(flavor) {
         return Err(rollback_and_describe(
             &backup,
+            &moved,
             flavor,
             was_running,
             format!("无法启动 CodeBuddy IDE 登录页：{error}"),
         ));
     }
 
-    // 成功打开登录页：清理整库备份副本（含旧 secret 行，不能长期留在 backups/）。
-    let backup_cleaned = backup.discard().is_ok();
+    // 成功打开登录页：清理整库备份副本与移开的旧登录态文件（含旧 secret/令牌，
+    // 不能长期留在 backups/）。
+    let db_cleaned = backup.discard().is_ok();
+    let files_cleaned = super::client_login::discard_archived(&moved).is_ok();
+    let backup_cleaned = db_cleaned && files_cleaned;
 
     Ok(json!({
         "ok": true,
@@ -369,6 +407,7 @@ pub fn prepare_codebuddy_ide_login(account_id: &str) -> Result<Value, String> {
         "variant": variant.as_str(),
         "previousAccount": previous_account,
         "previousSnapshotSaved": false,
+        "movedAuthFiles": moved.len(),
         "removedSecretRows": removed.len(),
         "backupCleaned": backup_cleaned,
     }))

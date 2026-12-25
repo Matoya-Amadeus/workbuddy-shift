@@ -34,7 +34,7 @@ export interface PrepareClientLoginResult {
   previousAccount: string;
   /** 桌面端：是否先保存了原账号的登录态快照（`credential-owner-handoffs`）。 */
   previousSnapshotSaved: boolean;
-  /** 桌面端：移开的认证文件数量。 */
+  /** 桌面端：移开的认证文件数量；IDE：移开的扩展宿主旧登录态文件（`Tencent-Cloud.genie-ide*.info`）数量。 */
   movedAuthFiles?: number;
   /** IDE：删除的本地 auth secret 行数（当前 key + 旧 key）。 */
   removedSecretRows?: number;

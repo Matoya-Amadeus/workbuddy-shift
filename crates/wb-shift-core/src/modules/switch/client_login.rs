@@ -67,7 +67,10 @@ pub(super) fn archive_auth_files(
 ///
 /// 只处理「原路径不存在且备份还在」的项；原路径已存在视为冲突并报错，避免覆盖
 /// 在故障窗口里由客户端重新写出的新认证文件。
-fn restore_archived(moved: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+///
+/// 同时供 `switch::ide_legacy_auth`（IDE 扩展宿主登录态文件的回滚）复用：两者都是
+/// 「rename 到备份目录 → 失败/清理时移回或删除」的同一套语义。
+pub(super) fn restore_archived(moved: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     let mut errors: Vec<String> = Vec::new();
     for (original, backup) in moved.iter().rev() {
         if original.exists() {
@@ -101,7 +104,9 @@ fn restore_archived(moved: &[(PathBuf, PathBuf)]) -> Result<(), String> {
 
 /// 成功后清理备份副本：先前登录态已由 `credential_owner::handoff` 快照保存（若为受管账号）
 /// 或用户已明确要求切换登录，备份不再保留，避免登录态副本长期留在 `backups/`。
-fn discard_archived(moved: &[(PathBuf, PathBuf)]) -> Result<(), String> {
+///
+/// 与 [`restore_archived`] 同属「移开 → 恢复/清理」语义，IDE 登录态准备也复用本函数。
+pub(super) fn discard_archived(moved: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     let mut errors: Vec<String> = Vec::new();
     for (_, backup) in moved {
         if backup.exists() {
