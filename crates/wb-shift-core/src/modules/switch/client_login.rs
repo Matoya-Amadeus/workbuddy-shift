@@ -178,6 +178,7 @@ pub fn prepare_workbuddy_login(account_id: &str) -> Result<Value, String> {
                 "previousAccount": "",
                 "previousSnapshotSaved": false,
                 "movedAuthFiles": 0,
+                "backupCleaned": true,
             }));
         }
     }
