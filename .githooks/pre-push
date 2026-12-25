@@ -1,0 +1,35 @@
+#!/bin/sh
+# 脱敏门禁 pre-push：推送前扫描本次推送的提交说明与新增改动。
+# stdin 每行：<local_ref> <local_sha> <remote_ref> <remote_sha>
+set -e
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+SCAN="$(dirname "$0")/desensitize/check-desensitization.mjs"
+[ -f "$SCAN" ] || SCAN="$ROOT/scripts/check-desensitization.mjs"
+[ -f "$SCAN" ] || exit 0
+ZERO=0000000000000000000000000000000000000000
+status=0
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -n "$local_ref" ] || continue
+  [ "$local_sha" = "$ZERO" ] && continue
+  base=""
+  if [ "$remote_sha" != "$ZERO" ]; then
+    base="$remote_sha"
+  else
+    for candidate in origin/main upstream/main fork/main; do
+      if git rev-parse --verify --quiet "$candidate" >/dev/null 2>&1; then
+        base="$(git merge-base "$candidate" "$local_sha" 2>/dev/null || true)"
+        [ -n "$base" ] && break
+      fi
+    done
+    if [ -z "$base" ]; then
+      base="$(git rev-list --max-parents=0 "$local_sha" | tail -n 1)"
+    fi
+  fi
+  [ -n "$base" ] || continue
+  if ! node "$SCAN" --diff "$base" "$local_sha"; then
+    echo "脱敏门禁未通过：本次推送包含敏感信息（分支 $local_ref）" >&2
+    status=1
+  fi
+done
+exit "$status"

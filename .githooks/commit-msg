@@ -1,0 +1,11 @@
+#!/bin/sh
+# 脱敏门禁 commit-msg：提交说明里不得带凭证/账号/本机信息。
+set -e
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+SCAN="$(dirname "$0")/desensitize/check-desensitization.mjs"
+[ -f "$SCAN" ] || SCAN="$ROOT/scripts/check-desensitization.mjs"
+[ -f "$SCAN" ] || exit 0
+node "$SCAN" --commit-msg "$1" || {
+  echo "脱敏门禁未通过：提交说明包含敏感信息，请修改后再提交（临时绕过：git commit --no-verify）" >&2
+  exit 1
+}

@@ -1,0 +1,11 @@
+#!/bin/sh
+# 脱敏门禁 pre-commit：提交前扫描暂存区新增行。
+set -e
+ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+SCAN="$(dirname "$0")/desensitize/check-desensitization.mjs"
+[ -f "$SCAN" ] || SCAN="$ROOT/scripts/check-desensitization.mjs"
+[ -f "$SCAN" ] || exit 0
+node "$SCAN" --staged || {
+  echo "脱敏门禁未通过：请移除暂存改动中的凭证/账号/本机信息后再提交（临时绕过：git commit --no-verify）" >&2
+  exit 1
+}

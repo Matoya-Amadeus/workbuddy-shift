@@ -1,0 +1,39 @@
+name: desensitize
+
+# fork 仓库专用的脱敏门禁：扫描 fork 所有分支相对上游 main 的改动与提交说明，
+# 拦截个人凭证、账号标识、本机路径 / 设备名等敏感信息。
+#
+# 具体词表放在本仓库 Secret `DESENSITIZE_DENYLIST`（每行或逗号分隔，不提交到仓库）；
+# 公开的通用规则在 scripts/check-desensitization.mjs 里（JWT / 邮箱 / 私钥 / 信封 / 本机路径）。
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Fetch fork branches and upstream main
+        run: |
+          git fetch --prune origin '+refs/heads/*:refs/remotes/origin/*'
+          git fetch --no-tags https://github.com/magicapple123/workbuddy-shift.git '+refs/heads/main:refs/remotes/upstream/main'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run desensitization scan
+        env:
+          DESENSITIZE_DENYLIST: ${{ secrets.DESENSITIZE_DENYLIST }}
+        run: node scripts/check-desensitization.mjs --all-refs refs/remotes/upstream/main
