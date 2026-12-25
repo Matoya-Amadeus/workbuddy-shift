@@ -183,7 +183,7 @@
             Some(&store.index_root()),
         )
         .expect("数据根与索引规格都在")
-        .with_db_member(|_id| DbMemberLiveness::Uncertain);
+        .with_db_member(|_id, _uid| DbMemberLiveness::Uncertain);
         let verdict = liveness.group(&store.store_at(&paths).groups[0]);
 
         assert!(
@@ -219,7 +219,7 @@
             Some(&store.index_root()),
         )
         .expect("数据根与索引规格都在")
-        .with_db_member(|_id| DbMemberLiveness::Alive);
+        .with_db_member(|_id, _uid| DbMemberLiveness::Alive);
         assert_eq!(
             liveness.group(&store.store_at(&paths).groups[0]),
             super::liveness::GroupLiveness::Alive
@@ -247,7 +247,7 @@
             Some(&store.index_root()),
         )
         .expect("数据根与索引规格都在")
-        .with_db_member(|_id| DbMemberLiveness::Absent);
+        .with_db_member(|_id, _uid| DbMemberLiveness::Absent);
         assert_eq!(
             liveness.group(&store.store_at(&paths).groups[0]),
             super::liveness::GroupLiveness::Gone
@@ -928,4 +928,57 @@
         let error = prune_at_paths(&store, &paths, SessionClient::VscodeExt, None, false, None)
             .unwrap_err();
         assert_eq!(blocked, error);
+    }
+
+
+    /// 新库有正向失效证据（已删/归档/归属变化）→ 不得回退旧索引救活幽灵组。
+    #[test]
+    fn group_with_gone_db_member_does_not_fall_back_to_the_legacy_index() {
+        let store = TempStore::new("liveness-db-gone-legacy-ghost");
+        let paths = store.ide_paths();
+        store.write_workspace_index(
+            CODEBUDDY_IDE_STORE,
+            "uid-ghost",
+            WS_A,
+            &[("session-uid-ghost", "旧树幽灵")],
+        );
+        store.create_session_dir(CODEBUDDY_IDE_STORE, "uid-ghost", WS_A, "session-uid-ghost");
+        store.seed_at(
+            &paths,
+            vec![group(
+                "g-ghost",
+                WbVariant::Cn,
+                vec![stored_member("m-ghost", "uid-ghost", MemberState::Active)],
+                Vec::new(),
+            )],
+        );
+        let stored = store.store_at(&paths);
+        let ghost = &stored.groups[0];
+
+        let mut legacy_only = super::liveness::index_liveness(
+            SessionClient::CodebuddyIde,
+            Some(&store.index_root()),
+        )
+        .expect("数据根与索引规格都在")
+        .with_db_member(|_id, _uid| DbMemberLiveness::Absent);
+        assert_eq!(
+            legacy_only.group(ghost),
+            super::liveness::GroupLiveness::Alive,
+            "旧目录树有索引条目与目录时，旧口径会判 Alive"
+        );
+
+        let mut liveness = super::liveness::index_liveness(
+            SessionClient::CodebuddyIde,
+            Some(&store.index_root()),
+        )
+        .expect("数据根与索引规格都在")
+        .with_db_member(|_id, uid| {
+            assert_eq!(uid, "uid-ghost", "新库判定必须带上成员账号 uid 做归属校验");
+            DbMemberLiveness::Gone
+        });
+        assert_eq!(
+            liveness.group(ghost),
+            super::liveness::GroupLiveness::Gone,
+            "新库已判失效的成员不得被旧目录树救活"
+        );
     }

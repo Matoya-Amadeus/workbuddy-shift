@@ -20,8 +20,31 @@ pub fn list_codebuddy_ide_sessions(uid: &str) -> Value {
         Some(root) => vscode_session::list_sessions_in_store(CODEBUDDY_IDE_STORE, &root, uid),
         None => empty_session_list(Some(uid), None),
     };
+    if let Some(sessions) = value.get_mut("sessions").and_then(Value::as_array_mut) {
+        drop_ghost_legacy_sessions_in(sessions, uid, conversations::db_path().as_deref());
+    }
     merge_db_sessions(&mut value, uid);
     value
+}
+
+/// 只剔除旧目录树里「新库已有同 id 正向失效证据」的幽灵行。
+///
+/// 保守口径：查无此行（未迁移老会话）或库不可读时一律保留；只有新库明确有该 id 的已删 /
+/// 已归档 / 归属别的账号记录时才剔除，避免误伤尚未完整迁移的旧会话。
+pub(super) fn drop_ghost_legacy_sessions_in(
+    sessions: &mut Vec<Value>,
+    uid: &str,
+    db: Option<&std::path::Path>,
+) {
+    sessions.retain(|row| {
+        let Some(id) = row.get("id").and_then(Value::as_str) else {
+            return true;
+        };
+        let state = db.map_or(conversations::SessionRowState::Unknown, |path| {
+            conversations::session_row_state_in(path, uid, id)
+        });
+        state != conversations::SessionRowState::Gone
+    });
 }
 
 /// 把新版会话库的行并入旧库列表载荷。
@@ -70,5 +93,50 @@ pub(super) fn list_current_ide_sessions(flavor: IdeFlavor) -> Value {
     match flavor.active_uid() {
         Some(uid) => list_codebuddy_ide_sessions(&uid),
         None => empty_session_list(None, ide_data_root().as_deref()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn session(id: &str) -> Value {
+        json!({ "id": id, "title": id })
+    }
+
+    #[test]
+    fn legacy_ghost_sessions_are_dropped_but_unmigrated_ones_are_kept() {
+        let root =
+            std::env::temp_dir().join(format!("wb-ghost-list-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&root).unwrap();
+        let db = root.join("codebuddy.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversations (
+                id TEXT PRIMARY KEY, user_id TEXT, title TEXT, workspace_key TEXT,
+                created_at INTEGER, last_message_at INTEGER, deleted_at INTEGER, archived_at INTEGER);
+             INSERT INTO conversations VALUES ('ghost-deleted', 'u1', '', 'w', 1, 1, 100, NULL);
+             INSERT INTO conversations VALUES ('ghost-archived', 'u1', '', 'w', 1, 1, NULL, 100);
+             INSERT INTO conversations VALUES ('ghost-moved', 'u2', '', 'w', 1, 1, NULL, NULL);
+             INSERT INTO conversations VALUES ('live-row', 'u1', '', 'w', 1, 1, NULL, NULL);",
+        )
+        .unwrap();
+        let mut sessions = vec![
+            session("ghost-deleted"),
+            session("ghost-archived"),
+            session("ghost-moved"),
+            session("unmigrated-old"),
+            session("live-row"),
+        ];
+        drop_ghost_legacy_sessions_in(&mut sessions, "u1", Some(&db));
+        let ids: Vec<&str> = sessions.iter().filter_map(|s| s["id"].as_str()).collect();
+        assert_eq!(ids, vec!["unmigrated-old", "live-row"]);
+
+        // 库缺失/不可读时不剔除任何旧会话（保守）。
+        let mut untouched = vec![session("ghost-deleted"), session("unmigrated-old")];
+        drop_ghost_legacy_sessions_in(&mut untouched, "u1", None);
+        assert_eq!(untouched.len(), 2);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
