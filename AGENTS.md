@@ -7,6 +7,20 @@
 这里写**约束与索引**，不写实现细节；能自动验证的规则必须落到第 10 节的门禁里，
 而不是只靠提示词或口头约定。
 
+## fork 专属约定（仅本 fork；上游 PR 不含本节）
+
+- **给上游（`magicapple123/workbuddy-shift`）开 PR 必须从 `origin/main` 切分支**，不要基于本地 `main`：
+  `fork/main` = 上游 `main` + fork 专属的脱敏 CI 提交（`.github/workflows/desensitize.yml`、`scripts/check-desensitization.mjs`、`.githooks/`），
+  基于本地 `main` 切分支会把这些 CI 提交带进上游 PR diff。
+
+  ```sh
+  git fetch origin main
+  git switch -c <branch> origin/main
+  ```
+
+  已经基于本地 `main` 切了分支：用 `git rebase --onto origin/main main <branch>` 只把 `<branch>` 独有提交搬到上游 main 上（去掉 fork CI 提交），再推 fork；不要向 `origin`（上游）强推。
+- 脱敏门禁：本机 hooks 用 `sh scripts/install-desensitize-hooks.sh` 安装（私有词表在 `~/.config/workbuddy-shift/desensitize-denylist.txt`，不入库）；fork 的 GitHub Actions 用 Secret `DESENSITIZE_DENYLIST`。写 PR / issue 评论前可用 `node scripts/check-desensitization.mjs --text <草稿文件>` 自检；`--all-files` / `--diff <base>` / `--all-refs <base>` 用于本地扫描。
+
 ## 0. 开工前检查清单（按顺序）
 
 1. **读规范**：本文件 → 按改动域读 `docs/ARCHITECTURE.md`（分层/模块职责）、
