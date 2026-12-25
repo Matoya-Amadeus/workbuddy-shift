@@ -2,16 +2,22 @@
 //!
 //! 官方客户端以当前 live 认证文件为登录态：直接打开只会恢复上次账号，不会出现登录页。
 //! 本模块按官方客户端行为准备登录现场：
-//! 1. 当前 live 若是某个受管账号：先保存其桌面端登录态快照（之后可从 Shift 切回，无需重登）；
+//! 1. 当前 live 若是某个受管账号：先保存其桌面端登录态快照（之后切回时校验通过可恢复）；
 //! 2. 关闭 WorkBuddy；
 //! 3. 把当前认证文件移到 Shift 备份目录（**不写** `.logged-out`：不主动吊销旧会话，
 //!    也让登录态快照的校验保持有效；客户端启动发现没有认证文件会进入登录页）；
 //! 4. 重新启动 WorkBuddy —— 用户用目标账号扫码登录一次即可。
 //!
+//! 本入口只是切号被拦后的**手动恢复辅助**：需要用户确认、扫码登录一次，不是免登切号修复。
+//!
 //! 若 WorkBuddy 当前 live 已是目标账号：只打开/聚焦，不改动登录态。
 //!
 //! 失败路径：任一步失败必须把已移走的认证文件放回原处并如实报告回滚结果；回滚失败时
 //! 保留备份并明确告知备份位置，绝不谎报「已恢复」。
+//!
+//! 锁：仅在移走/恢复认证文件的临界区持 `credentials.lock`（锁内不再取任何其它锁，
+//! 遵守 `credentials.lock → session-ops → session-links` 顺序）；关/开客户端与
+//! handoff 快照（会取 `credential-owner.lock`）都在锁外完成，宿主用 `SwitchState` 防并发。
 
 use std::path::{Path, PathBuf};
 
@@ -111,6 +117,34 @@ fn discard_archived(moved: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     }
 }
 
+fn backup_paths_note(moved: &[(PathBuf, PathBuf)], backup_dir: &Path) -> String {
+    let paths: Vec<String> = moved
+        .iter()
+        .map(|(_, backup)| backup.display().to_string())
+        .collect();
+    if paths.is_empty() {
+        format!("备份目录：{}", backup_dir.display())
+    } else {
+        format!("备份保留在：{}", paths.join("、"))
+    }
+}
+
+/// live 认证文件里的 access/refresh token 必须都是 `$wbEncrypted` 信封，才允许调用既有
+/// handoff 保存登录态快照；明文 token 一律不落盘（#143 结论 / #151 条件 5）。
+fn live_tokens_are_enveloped(variant: WbVariant) -> bool {
+    let Some(root) = auth_file::read_auth_file(variant) else {
+        return false;
+    };
+    let Some(auth) = root.get("auth").and_then(Value::as_object) else {
+        return false;
+    };
+    ["accessToken", "refreshToken"].iter().all(|key| {
+        auth.get(*key)
+            .and_then(Value::as_object)
+            .is_some_and(|token| token.contains_key("$wbEncrypted"))
+    })
+}
+
 /// 切号被拦在「WorkBuddy 中尚未登录该账号」时调用：退出 WorkBuddy 当前账号并打开登录页。
 ///
 /// 返回不含任何令牌：`{ ok, alreadyLoggedIn, kind, variant, previousAccount,
@@ -143,11 +177,9 @@ pub fn prepare_workbuddy_login(account_id: &str) -> Result<Value, String> {
         }
     }
 
-    // 0) 凭据写锁覆盖「快照保存 → 关客户端 → 移认证文件 → 重启」全程：与刷新/切号
-    //    共用同一把跨进程锁，避免另一个实例或保活在此期间重写认证文件。
-    let _credential_lock = auth_file::try_acquire_credential_write_lock()?;
-
-    // 1) 当前 live 若是某个受管账号：先保存桌面端快照，保证之后能从 Shift 切回。
+    // 1) 当前 live 若是某个受管账号：只有 access/refresh token 均为加密信封时才走既有
+    //    handoff 能力保存快照；明文 token 一律不落盘（#143 结论）。handoff 内部会取
+    //    credential-owner.lock，因此必须在 credentials.lock 之外调用，遵守锁顺序。
     let previous = auth_file::read_auth_file(variant).and_then(|root| {
         account::load_accounts().into_iter().find(|candidate| {
             account::variant_of(candidate) == variant && auth_file::same_account(candidate, &root)
@@ -159,11 +191,13 @@ pub fn prepare_workbuddy_login(account_id: &str) -> Result<Value, String> {
         .unwrap_or_default();
     let mut previous_snapshot_saved = false;
     if let Some(previous_acc) = previous.as_ref() {
-        credential_owner::handoff::capture(variant, previous_acc).map_err(|error| {
-            format!("无法保存当前 WorkBuddy 登录态快照（已取消，登录文件未改动）：{error}")
-        })?;
-        previous_snapshot_saved = true;
-        credential_owner::note_handoff_snapshot(previous_acc)?;
+        if live_tokens_are_enveloped(variant) {
+            credential_owner::handoff::capture(variant, previous_acc).map_err(|error| {
+                format!("无法保存当前 WorkBuddy 登录态快照（已取消，登录文件未改动）：{error}")
+            })?;
+            previous_snapshot_saved = true;
+            credential_owner::note_handoff_snapshot(previous_acc)?;
+        }
     }
 
     // 2) 关闭 WorkBuddy（未运行则跳过）。
@@ -172,26 +206,59 @@ pub fn prepare_workbuddy_login(account_id: &str) -> Result<Value, String> {
         process::close_workbuddy(variant, 20)?;
     }
 
-    // 3) 移开当前认证文件（不写 `.logged-out`）。
+    // 3) 移开当前认证文件（不写 `.logged-out`）；credentials.lock 只覆盖这一步，锁内不取其它锁。
     let stamp = format!(
         "workbuddy-login-{}-{}",
         crate::modules::config::now_ms(),
         std::process::id()
     );
     let backup_dir = crate::modules::config::store_dir().join("backups");
-    let archived = archive_auth_files(variant, &backup_dir, &stamp)?;
+    let archived = match auth_file::try_acquire_credential_write_lock() {
+        Ok(_credential_lock) => match archive_auth_files(variant, &backup_dir, &stamp) {
+            Ok(moved) => moved,
+            Err(error) => {
+                let reopen = if was_running {
+                    match process::launch_workbuddy(variant, None) {
+                        Ok(()) => "；已重新打开 WorkBuddy",
+                        Err(_) => "；且重新打开 WorkBuddy 失败",
+                    }
+                } else {
+                    ""
+                };
+                return Err(format!("{error}{reopen}"));
+            }
+        },
+        Err(lock_error) => {
+            let reopen = if was_running {
+                match process::launch_workbuddy(variant, None) {
+                    Ok(()) => "；已重新打开 WorkBuddy",
+                    Err(_) => "；且重新打开 WorkBuddy 失败",
+                }
+            } else {
+                ""
+            };
+            return Err(format!(
+                "无法获取凭据写入锁，未改动认证文件（{lock_error}）{reopen}"
+            ));
+        }
+    };
 
     // 4) 重新启动 WorkBuddy —— 无认证文件 → 进入登录页；启动失败恢复原文件并如实报告。
     if let Err(error) = process::launch_workbuddy(variant, None) {
-        return Err(match restore_archived(&archived) {
+        let restore_result = match auth_file::try_acquire_credential_write_lock() {
+            Ok(_credential_lock) => restore_archived(&archived),
+            Err(lock_error) => Err(format!("无法获取凭据写入锁：{lock_error}")),
+        };
+        return Err(match restore_result {
             Ok(()) => format!("无法启动 WorkBuddy 登录页（已恢复原认证文件）：{error}"),
             Err(rollback_error) => format!(
-                "无法启动 WorkBuddy 登录页：{error}；且恢复原认证文件失败：{rollback_error}"
+                "无法启动 WorkBuddy 登录页：{error}；且恢复原认证文件失败：{rollback_error}；{}",
+                backup_paths_note(&archived, &backup_dir)
             ),
         });
     }
 
-    // 5) 登录页已打开：清理已移走的备份副本（避免备份长期堆积/泄漏）。
+    // 5) 登录页已打开：成功后才清理已移走的备份副本（避免备份长期堆积/泄漏）。
     let backup_cleaned = discard_archived(&archived).is_ok();
 
     Ok(json!({
@@ -310,5 +377,54 @@ mod tests {
     fn prepare_workbuddy_login_rejects_unknown_account() {
         let error = prepare_workbuddy_login("no-such-account-id").expect_err("未知账号应拒绝");
         assert!(error.contains("账号不存在"), "{error}");
+    }
+
+    /// 只有 access/refresh token 都是 `$wbEncrypted` 信封时才允许保存既有 handoff 快照；
+    /// 明文 token 一律不落盘（#151 条件 5）。
+    #[tokio::test]
+    async fn live_tokens_are_enveloped_rejects_plaintext_tokens() {
+        let _env = crate::modules::TEST_ENV_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!(
+            "wb-prepare-login-envelope-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let previous_home = std::env::var_os(HOME_ENV_VAR);
+        std::env::set_var(HOME_ENV_VAR, &root);
+        let auth_dir = root.join(".workbuddy").join("auth");
+        std::fs::create_dir_all(&auth_dir).expect("建 auth 目录");
+        std::fs::write(auth_dir.join("workbuddy-desktop.info.migrated"), "{}").expect("写迁移标记");
+        let auth_file = auth_dir.join("workbuddy-desktop.info");
+        let envelope = json!({"$wbEncrypted": 1, "envelope": "blob"});
+        std::fs::write(
+            &auth_file,
+            json!({
+                "account": {"uid": "u1"},
+                "auth": {"accessToken": "at-plain", "refreshToken": "rt-plain"}
+            })
+            .to_string(),
+        )
+        .expect("写明文认证文件");
+        assert!(
+            !live_tokens_are_enveloped(WbVariant::Cn),
+            "明文 AT/RT 不得走 handoff 快照"
+        );
+        std::fs::write(
+            &auth_file,
+            json!({
+                "account": {"uid": "u1"},
+                "auth": {"accessToken": envelope, "refreshToken": envelope}
+            })
+            .to_string(),
+        )
+        .expect("写信封认证文件");
+        assert!(
+            live_tokens_are_enveloped(WbVariant::Cn),
+            "信封 token 可以走既有 handoff 快照"
+        );
+        match previous_home {
+            Some(value) => std::env::set_var(HOME_ENV_VAR, value),
+            None => std::env::remove_var(HOME_ENV_VAR),
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

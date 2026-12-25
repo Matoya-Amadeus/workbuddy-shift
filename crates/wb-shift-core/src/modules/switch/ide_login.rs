@@ -67,6 +67,8 @@ pub(super) struct StateDbBackup {
     pairs: Vec<(PathBuf, PathBuf)>,
     /// 备份时不存在的伴随文件（-wal / -shm）：回滚时应清掉可能出现的残留。
     absent: Vec<PathBuf>,
+    /// 备份目录（回滚失败时明确提示备份位置）。
+    backup_dir: PathBuf,
 }
 
 impl StateDbBackup {
@@ -79,6 +81,7 @@ impl StateDbBackup {
             return Ok(Self {
                 pairs: Vec::new(),
                 absent: Vec::new(),
+                backup_dir: backup_dir.to_path_buf(),
             });
         };
         std::fs::create_dir_all(backup_dir)
@@ -96,15 +99,38 @@ impl StateDbBackup {
         ] {
             let backup = backup_dir.join(format!("{stamp}-{suffix}{db_name}"));
             if path.exists() {
-                std::fs::copy(&path, &backup).map_err(|error| {
-                    format!("备份 IDE 登录态文件失败（{}）：{error}", path.display())
-                })?;
+                if let Err(error) = std::fs::copy(&path, &backup) {
+                    for (_, written) in &pairs {
+                        let _ = std::fs::remove_file(written);
+                    }
+                    return Err(format!(
+                        "备份 IDE 登录态文件失败（{}）：{error}",
+                        path.display()
+                    ));
+                }
                 pairs.push((path, backup));
             } else {
                 absent.push(path);
             }
         }
-        Ok(Self { pairs, absent })
+        Ok(Self {
+            pairs,
+            absent,
+            backup_dir: backup_dir.to_path_buf(),
+        })
+    }
+
+    fn location(&self) -> String {
+        let files: Vec<String> = self
+            .pairs
+            .iter()
+            .map(|(_, backup)| backup.display().to_string())
+            .collect();
+        if files.is_empty() {
+            self.backup_dir.display().to_string()
+        } else {
+            files.join("、")
+        }
     }
 
     /// 恢复原状；任何 copy/remove 失败都收集并返回 `Err`，不静默吞掉。
@@ -182,7 +208,12 @@ fn rollback_and_describe(
     original: String,
 ) -> String {
     let mut message = original;
-    match backup.restore() {
+    // 回滚也要在 credentials.lock 内完成；锁内不再取其它锁。
+    let restore = match auth_file::try_acquire_credential_write_lock() {
+        Ok(_credential_lock) => backup.restore(),
+        Err(lock_error) => Err(format!("无法获取凭据写入锁：{lock_error}")),
+    };
+    match restore {
         Ok(()) => {
             message.push_str("；已恢复原登录态备份");
             // 回滚成功后备份副本已无保留价值（备份自身的副本）；清理失败不掩盖主错误，
@@ -192,11 +223,7 @@ fn rollback_and_describe(
         Err(error) => {
             message.push_str(&format!(
                 "；且恢复原登录态失败：{error}（备份仍保留在 {}）",
-                backup
-                    .pairs
-                    .first()
-                    .map(|(_, backup)| backup.display().to_string())
-                    .unwrap_or_default()
+                backup.location()
             ));
         }
     }
@@ -260,16 +287,15 @@ pub fn prepare_codebuddy_ide_login(account_id: &str) -> Result<Value, String> {
         .map(account::account_display_name)
         .unwrap_or_default();
 
-    // 凭据写锁覆盖「关 IDE → 备份 → 删 auth 行 → 重启」全程：与刷新/切号共用同一把锁。
-    let _credential_lock = auth_file::try_acquire_credential_write_lock()?;
-
-    // 关闭 IDE（未运行则跳过）。
+    // 关闭 IDE（未运行则跳过；关/开进程不持 credentials.lock）。
     let was_running = ide_running(flavor);
     if was_running {
         close_ide(flavor)?;
     }
 
     // 备份 state.vscdb(+wal/shm)，只删登录 secret 行（不吊销服务端会话）。
+    // credentials.lock 只覆盖「备份 + 删行」短临界区，锁内不取其它锁；SQLite busy 重试
+    // 上限由 remove_auth_secret_rows_for 控制（3 次），不长时间持锁。
     let stamp = format!(
         "ide-login-{}-{}-{}",
         flavor_label(flavor),
@@ -278,8 +304,39 @@ pub fn prepare_codebuddy_ide_login(account_id: &str) -> Result<Value, String> {
     );
     let backup_dir = config::store_dir().join("backups");
     let db = vscode_cn_inject::existing_state_db_path_for(flavor.target(), None);
-    let backup = StateDbBackup::create(db.as_deref(), &backup_dir, &stamp)?;
-    let removed = match vscode_cn_inject::remove_auth_secret_rows_for(flavor.target(), None) {
+    let (backup, removed_result) = match auth_file::try_acquire_credential_write_lock() {
+        Ok(_credential_lock) => match StateDbBackup::create(db.as_deref(), &backup_dir, &stamp) {
+            Ok(backup) => {
+                let removed = vscode_cn_inject::remove_auth_secret_rows_for(flavor.target(), None);
+                (backup, removed)
+            }
+            Err(error) => {
+                let reopen = if was_running {
+                    match launch_ide(flavor) {
+                        Ok(()) => "；已重新打开 IDE",
+                        Err(_) => "；且重新打开 IDE 失败",
+                    }
+                } else {
+                    ""
+                };
+                return Err(format!("{error}{reopen}"));
+            }
+        },
+        Err(lock_error) => {
+            let reopen = if was_running {
+                match launch_ide(flavor) {
+                    Ok(()) => "；已重新打开 IDE",
+                    Err(_) => "；且重新打开 IDE 失败",
+                }
+            } else {
+                ""
+            };
+            return Err(format!(
+                "无法获取凭据写入锁，未改动 IDE 登录态（{lock_error}）{reopen}"
+            ));
+        }
+    };
+    let removed = match removed_result {
         Ok(keys) => keys,
         Err(error) => {
             return Err(rollback_and_describe(
@@ -392,6 +449,7 @@ mod tests {
         let backup = StateDbBackup {
             pairs: vec![(original, missing_backup)],
             absent: Vec::new(),
+            backup_dir: root.join("backups"),
         };
         let error = backup
             .restore()

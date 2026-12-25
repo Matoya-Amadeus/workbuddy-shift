@@ -253,7 +253,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     if (!account || busy || loginPreparing) return;
     if (
       !window.confirm(
-        "将先保存 WorkBuddy 当前登录态快照，再退出当前登录并重新打开 WorkBuddy 登录页。已登录的 CodeBuddy IDE 不受影响。继续？",
+        "将退出 WorkBuddy 当前登录并重新打开登录页（可安全快照时会先走既有登录态快照；不吊销服务端会话）。已登录的 CodeBuddy IDE 不受影响。继续？",
       )
     ) {
       return;
@@ -266,8 +266,10 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
         res.alreadyLoggedIn
           ? `WorkBuddy 已登录「${displayName(account)}」，已切换到前台。`
           : `已打开 WorkBuddy 登录页，请用「${displayName(account)}」扫码登录一次；${
-              res.previousSnapshotSaved
-                ? `原登录账号「${res.previousAccount || "已保存"}」的登录态已保存，可随时切回。`
+              res.previousAccount
+                ? res.previousSnapshotSaved
+                  ? `原登录账号「${res.previousAccount}」的登录态快照已保存（切回校验通过时可恢复）。`
+                  : `原登录账号「${res.previousAccount}」未保存登录态快照（明文令牌不落盘），需要时请重新登录。`
                 : "不会影响 CodeBuddy IDE 的登录状态。"
             }`,
       );
@@ -578,7 +580,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
               variant="outline"
               disabled={busy || loginPreparing || !account}
               onClick={() => void openWorkbuddyForLogin()}
-              title="切号被拦在「WorkBuddy 中尚未登录该账号」时使用：保存当前登录态后打开 WorkBuddy 登录页扫码一次"
+              title="切号被拦在「WorkBuddy 中尚未登录该账号」时使用：本地退出当前登录并打开登录页扫码一次（不吊销服务端会话；不是免登切号）"
             >
               {loginPreparing ? "准备登录页…" : "在 WorkBuddy 中登录该账号…"}
             </Button>

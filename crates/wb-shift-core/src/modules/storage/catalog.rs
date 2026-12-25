@@ -263,7 +263,7 @@ fn tool_categories(
         usage: login_usage,
         units: login_units,
         deletable: true,
-        note: "每次切换前留下的登录态副本，保留最新一份即可".into(),
+        note: "登录页准备/切号前的临时登录态备份：成功后即删，失败时保留供回滚；确认不再需要后可在此清理".into(),
         protected: None,
     });
 

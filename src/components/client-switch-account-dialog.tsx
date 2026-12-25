@@ -243,7 +243,7 @@ export function ClientSwitchAccountDialog({
     if (!account || isVscode || busy || loginPreparing) return;
     if (
       !window.confirm(
-        "将先备份 IDE 登录态，再退出 CodeBuddy IDE 当前账号并重新打开登录页。已登录的 WorkBuddy 不受影响。继续？",
+        "将先备份 IDE 登录态，再退出 CodeBuddy IDE 当前账号并重新打开登录页（只删本地登录态、不吊销服务端会话）。已登录的 WorkBuddy 不受影响。继续？",
       )
     ) {
       return;
@@ -488,7 +488,7 @@ export function ClientSwitchAccountDialog({
                 variant="outline"
                 disabled={busy || loginPreparing || !account}
                 onClick={() => void openIdeForLogin()}
-                title="切号被拦在「CodeBuddy IDE 中尚未登录该账号」时使用：本地退出当前 IDE 账号后打开登录页扫码一次"
+                title="切号被拦在「CodeBuddy IDE 中尚未登录该账号」时使用：本地退出当前 IDE 账号后打开登录页扫码一次（不吊销服务端会话；不是免登切号）"
               >
                 {loginPreparing ? "准备登录页…" : "在 CodeBuddy IDE 中登录该账号…"}
               </Button>

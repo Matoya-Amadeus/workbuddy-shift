@@ -270,6 +270,30 @@ fn set_mtime(path: &Path, time: std::time::SystemTime) {
     file.set_modified(time).expect("设置 mtime");
 }
 
+/// 登录页准备/切号留下的登录态备份进入「登录态备份」可清理分类（不落进只读 other）；
+/// 说明文案写清「成功即删、失败保留供回滚」的保留策略。
+#[test]
+fn login_backups_are_listed_as_deletable_category() {
+    let sandbox = Sandbox::new("login-backups");
+    let backups = sandbox.base.join(".workbuddy-shift").join("backups");
+    std::fs::create_dir_all(&backups).expect("建备份目录");
+    std::fs::write(
+        backups.join("workbuddy-login-1-workbuddy-desktop.info"),
+        b"{}",
+    )
+    .expect("写 WorkBuddy 登录页准备备份");
+    std::fs::write(backups.join("ide-login-cn-1-state.vscdb"), b"db")
+        .expect("写 IDE 登录页准备备份");
+    std::fs::write(backups.join("unrelated.txt"), b"x").expect("写无关文件");
+
+    let catalog = catalog::catalog(&sandbox.roots, WbVariant::Cn, "");
+    let category =
+        catalog::find(&catalog.categories, "tool.login-backups").expect("登录态备份分类");
+    assert!(category.deletable, "登录态备份应可清理");
+    assert_eq!(category.units.len(), 2, "只列登录态备份文件");
+    assert!(category.note.contains("成功后即删"), "说明保留策略");
+}
+
 #[test]
 fn whitelist_rejects_outside_paths() {
     let sandbox = Sandbox::new("whitelist");
