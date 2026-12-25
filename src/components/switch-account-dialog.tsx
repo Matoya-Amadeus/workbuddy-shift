@@ -66,6 +66,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   /** 展开的节点：任务 / 空间 / 文件夹。默认全部收起。 */
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
+  const [loginPreparing, setLoginPreparing] = useState(false);
   const [error, setError] = useState("");
   const [currentUid, setCurrentUid] = useState<string | null>(null);
   /**
@@ -246,6 +247,38 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     notifySwitchResult({ result: res, account: account!, sessions, syncGroups, requestedCopy, requestedSync });
     onOpenChange(false);
     onDone?.();
+  }
+
+  async function openWorkbuddyForLogin() {
+    if (!account || busy || loginPreparing) return;
+    if (
+      !window.confirm(
+        "将退出 WorkBuddy 当前登录并重新打开登录页（可安全快照时会先走既有登录态快照；不吊销服务端会话）。已登录的 CodeBuddy IDE 不受影响。继续？",
+      )
+    ) {
+      return;
+    }
+    setLoginPreparing(true);
+    setError("");
+    try {
+      const res = await api.prepareWorkbuddyLogin(account.id);
+      toast.info(
+        res.alreadyLoggedIn
+          ? `WorkBuddy 已登录「${displayName(account)}」，已切换到前台。`
+          : `已打开 WorkBuddy 登录页，请用「${displayName(account)}」扫码登录一次；${
+              res.previousAccount
+                ? res.previousSnapshotSaved
+                  ? `原登录账号「${res.previousAccount}」的登录态快照已保存（切回校验通过时可恢复）。`
+                  : `原登录账号「${res.previousAccount}」未保存登录态快照（明文令牌不落盘），需要时请重新登录。`
+                : "不会影响 CodeBuddy IDE 的登录状态。"
+            }`,
+      );
+      onOpenChange(false);
+    } catch (caught) {
+      setError(api.asError(caught));
+    } finally {
+      setLoginPreparing(false);
+    }
   }
 
   async function doSwitch() {
@@ -542,6 +575,15 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
             )}
           </div>
           <div className="flex shrink-0 gap-2">
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy || loginPreparing || !account}
+              onClick={() => void openWorkbuddyForLogin()}
+              title="切号被拦在「WorkBuddy 中尚未登录该账号」时使用：本地退出当前登录并打开登录页扫码一次（不吊销服务端会话；不是免登切号）"
+            >
+              {loginPreparing ? "准备登录页…" : "在 WorkBuddy 中登录该账号…"}
+            </Button>
             <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
               取消
             </Button>

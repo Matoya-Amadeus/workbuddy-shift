@@ -578,6 +578,22 @@ pub(crate) struct OpenClientRequest {
     pub(crate) variant: Option<String>,
 }
 
+/// `POST /api/clients/prepare-workbuddy-login` —— 为指定账号在 WorkBuddy 中原生登录准备
+/// 登录页；字段与 Tauri command `prepare_workbuddy_login(account_id)` 逐字一致。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct PrepareWorkbuddyLoginRequest {
+    pub(crate) account_id: String,
+}
+
+/// `POST /api/clients/prepare-codebuddy-ide-login` —— 为指定账号在 CodeBuddy IDE 中原生
+/// 登录准备登录页；字段与 Tauri command `prepare_codebuddy_ide_login(account_id)` 逐字一致。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct PrepareCodebuddyIdeLoginRequest {
+    pub(crate) account_id: String,
+}
+
 // ---------------------------------------------------------------------------
 // 存储管理（T3）
 // ---------------------------------------------------------------------------

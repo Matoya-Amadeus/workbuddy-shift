@@ -60,6 +60,14 @@ const ROUTES: Record<string, Route> = {
   get_accounts: { method: "GET", path: "/api/accounts" },
   get_codebuddy_cli_status: { method: "GET", path: "/api/codebuddy-cli/status" },
   open_client: { method: "POST", path: "/api/clients/open" },
+  prepare_workbuddy_login: {
+    method: "POST",
+    path: "/api/clients/prepare-workbuddy-login",
+  },
+  prepare_codebuddy_ide_login: {
+    method: "POST",
+    path: "/api/clients/prepare-codebuddy-ide-login",
+  },
   // issue #74 / T12：客户端安装位置（手动指定 + 解析链）。GET 是整卡视图，
   // 两条 POST 分别是「保存一行」与「恢复自动检测」，都只影响本机配置。
   get_client_paths: { method: "GET", path: "/api/client-paths" },

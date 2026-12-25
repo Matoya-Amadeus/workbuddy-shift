@@ -1,8 +1,10 @@
 //! clients 域的 HTTP handler。
 
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::Response;
 use axum::Json;
+use std::sync::Arc;
 
 use crate::api::*;
 use serde_json::json;
@@ -45,6 +47,57 @@ pub(crate) async fn api_open_client(Json(body): Json<OpenClientRequest>) -> Resp
     };
     let variant = variant::WbVariant::parse(body.variant.as_deref());
     let result = tokio::task::spawn_blocking(move || launcher::open(kind, variant)).await;
+    match result {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(error.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// POST /api/clients/prepare-workbuddy-login —— 保存当前 WorkBuddy 登录态快照并打开登录页。
+///
+/// 与 `/api/switch` 共用 `SwitchState`：已有切换/准备任务在跑时返回 409，避免两个
+/// 执行者同时关客户端、改认证文件。
+pub(crate) async fn api_prepare_workbuddy_login(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PrepareWorkbuddyLoginRequest>,
+) -> Response {
+    if body.account_id.trim().is_empty() {
+        return json_err("缺少 accountId".to_string(), StatusCode::BAD_REQUEST);
+    }
+    if !state.switch.try_begin() {
+        return json_err("已有切换任务进行中".to_string(), StatusCode::CONFLICT);
+    }
+    let task_state = Arc::clone(&state.switch);
+    let result = tokio::task::spawn_blocking(move || {
+        let _run_guard = task_state.run_guard();
+        switch::prepare_workbuddy_login(&body.account_id)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(error.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// POST /api/clients/prepare-codebuddy-ide-login —— 退出 IDE 当前账号并打开登录页。
+pub(crate) async fn api_prepare_codebuddy_ide_login(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PrepareCodebuddyIdeLoginRequest>,
+) -> Response {
+    if body.account_id.trim().is_empty() {
+        return json_err("缺少 accountId".to_string(), StatusCode::BAD_REQUEST);
+    }
+    if !state.switch.try_begin() {
+        return json_err("已有切换任务进行中".to_string(), StatusCode::CONFLICT);
+    }
+    let task_state = Arc::clone(&state.switch);
+    let result = tokio::task::spawn_blocking(move || {
+        let _run_guard = task_state.run_guard();
+        switch::prepare_codebuddy_ide_login(&body.account_id)
+    })
+    .await;
     match result {
         Ok(Ok(value)) => json_ok(value),
         Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),

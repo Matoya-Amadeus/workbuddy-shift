@@ -376,6 +376,8 @@ pub fn run() {
             commands::reset_client_path,
             commands::get_codebuddy_cli_status,
             commands::open_client,
+            commands::prepare_workbuddy_login,
+            commands::prepare_codebuddy_ide_login,
             commands::install_codebuddy_cli_helper,
             commands::switch_codebuddy_cli_account,
             commands::get_codebuddy_cn_ide_status,

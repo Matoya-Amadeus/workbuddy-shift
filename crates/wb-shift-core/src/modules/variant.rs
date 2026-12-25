@@ -359,6 +359,16 @@ impl WbVariant {
             .join(self.auth_file_name())
     }
 
+    /// 旧登录态目录（`<…>/CodeBuddyExtension/Data/Public/auth`）。
+    ///
+    /// 桌面端迁移前的认证文件与 IDE 扩展宿主的本地登录态文件
+    /// （`Tencent-Cloud.genie-ide*.info`）共用这个目录。
+    pub fn legacy_public_auth_dir() -> PathBuf {
+        extension_data_dir_at(&home_dir(), HostOs::current())
+            .join("Public")
+            .join("auth")
+    }
+
     /// 5.13 迁移后的新位置：客户端数据根下的 `auth/<name>`。
     fn migrated_auth_file_path_at(self, home: &Path) -> PathBuf {
         self.data_root_at(home)

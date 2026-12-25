@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Loader2 } from "lucide-react";
+import { toast } from "sonner";
 
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -114,6 +115,7 @@ export function ClientSwitchAccountDialog({
   /** 自动关闭并重开 VS Code：默认开启，持久化到 localStorage。 */
   const [autoRestart, setAutoRestart] = useState<boolean>(() => (isVscode ? readAutoRestart() : true));
   const [busy, setBusy] = useState(false);
+  const [loginPreparing, setLoginPreparing] = useState(false);
   const [error, setError] = useState("");
   /** 当前 tab：与 WorkBuddy 切换弹窗同一顺序与默认值（关联会话在前）。 */
   const [tab, setTab] = useState<"links" | "copy">("links");
@@ -236,6 +238,32 @@ export function ClientSwitchAccountDialog({
   const linkCounts = countLinkGroups(syncGroups);
   const syncableCount = syncGroups.filter(isDirectlySyncable).length;
   const needsGuard = shouldPromptUnsynced(syncableCount, syncCount);
+
+  async function openIdeForLogin() {
+    if (!account || isVscode || busy || loginPreparing) return;
+    if (
+      !window.confirm(
+        "将先备份 IDE 登录态，再退出 CodeBuddy IDE 当前账号并重新打开登录页（只删本地登录态、不吊销服务端会话）。已登录的 WorkBuddy 不受影响。继续？",
+      )
+    ) {
+      return;
+    }
+    setLoginPreparing(true);
+    setError("");
+    try {
+      const res = await api.prepareCodebuddyIdeLogin(account.id);
+      toast.info(
+        res.alreadyLoggedIn
+          ? `CodeBuddy IDE 已登录「${displayName(account)}」，已切换到前台。`
+          : `已打开 CodeBuddy IDE 登录页，请用「${displayName(account)}」扫码登录一次。`,
+      );
+      onOpenChange(false);
+    } catch (caught) {
+      setError(api.asError(caught));
+    } finally {
+      setLoginPreparing(false);
+    }
+  }
 
   /** 确认入口：有可快进项却一项没勾时先拦一次；选择「仍然切换」后本次弹窗内不再打扰。 */
   function requestConfirm() {
@@ -454,6 +482,17 @@ export function ClientSwitchAccountDialog({
             {summarySub && <div className="text-xs text-muted-foreground">{summarySub}</div>}
           </div>
           <div className="flex shrink-0 gap-2">
+            {!isVscode && (
+              <Button
+                type="button"
+                variant="outline"
+                disabled={busy || loginPreparing || !account}
+                onClick={() => void openIdeForLogin()}
+                title="切号被拦在「CodeBuddy IDE 中尚未登录该账号」时使用：本地退出当前 IDE 账号后打开登录页扫码一次（不吊销服务端会话；不是免登切号）"
+              >
+                {loginPreparing ? "准备登录页…" : "在 CodeBuddy IDE 中登录该账号…"}
+              </Button>
+            )}
             <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
               取消
             </Button>

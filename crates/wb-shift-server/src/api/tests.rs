@@ -792,3 +792,60 @@ async fn credential_save_rejects_unknown_variant_with_400() {
         "错误文案要说明可接受值：{error}"
     );
 }
+
+/// 登录页准备端点的请求体 DTO：camelCase `accountId`，缺省为空串（由 handler 边界 400）。
+#[test]
+fn prepare_login_requests_use_camel_case_account_id() {
+    let workbuddy: super::PrepareWorkbuddyLoginRequest =
+        serde_json::from_value(json!({ "accountId": "acc-1" })).expect("WorkBuddy 请求体");
+    assert_eq!(workbuddy.account_id, "acc-1");
+    let ide: super::PrepareCodebuddyIdeLoginRequest =
+        serde_json::from_value(json!({ "accountId": "acc-2" })).expect("IDE 请求体");
+    assert_eq!(ide.account_id, "acc-2");
+    let empty: super::PrepareWorkbuddyLoginRequest =
+        serde_json::from_value(json!({})).expect("空请求体仍可解析，由 handler 拒绝");
+    assert!(empty.account_id.is_empty());
+}
+
+/// 登录页准备端点：空 accountId 在边界 400；已有切换任务占用 SwitchState 时 409。
+#[tokio::test]
+async fn prepare_login_routes_reject_empty_account_and_busy_switch() {
+    for uri in [
+        "/api/clients/prepare-workbuddy-login",
+        "/api/clients/prepare-codebuddy-ide-login",
+    ] {
+        let state = shared_state();
+        let request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:57910")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "accountId": "  " }).to_string()))
+            .expect("构造空 accountId 请求");
+        let response = app_router(state)
+            .oneshot(request)
+            .await
+            .expect("Router 应返回响应");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let body = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("读取响应体");
+        let value: serde_json::Value = serde_json::from_slice(&body).expect("响应是 JSON");
+        assert_eq!(value["ok"], json!(false));
+
+        let state = shared_state();
+        assert!(state.switch.try_begin(), "测试先占用切换运行标记");
+        let request = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:57910")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "accountId": "acc-1" }).to_string()))
+            .expect("构造忙碌请求");
+        let response = app_router(state)
+            .oneshot(request)
+            .await
+            .expect("Router 应返回响应");
+        assert_eq!(response.status(), StatusCode::CONFLICT, "{uri}");
+    }
+}
