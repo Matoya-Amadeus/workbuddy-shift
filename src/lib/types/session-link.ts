@@ -426,6 +426,8 @@ export interface SessionGroupAllSafeReport {
   restartedEditor?: boolean;
   /** 写入已完成但宿主未能自动重新打开（无 `errors` 数组时用它兜底）。 */
   editorError?: string;
+  /** ≥1GB 待确认项：本次尚未写入，确认后带 `confirmLargeSessions` 重跑（ISS-04）。 */
+  needsConfirm?: NeedsConfirmItem[];
 }
 
 export interface SessionGroupActionReport {

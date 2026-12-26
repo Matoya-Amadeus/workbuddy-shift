@@ -3,7 +3,10 @@ import { toast } from "sonner";
 
 import * as api from "@/lib/api";
 import { notifyFailure } from "@/lib/failure-notice";
+import { needsConfirmOf } from "@/components/switch-account-dialog/large-session-confirm";
+import { useLargeSessionConfirm } from "@/components/switch-account-dialog/use-large-session-confirm";
 import type {
+  NeedsConfirmItem,
   SessionGroupClient,
   SessionGroupMemberDetail,
   SessionGroupPruneReport,
@@ -38,6 +41,10 @@ export interface SessionActionsController {
   /** 跨组批量同步的候选：非空即打开确认框（`null` = 未在确认）。 */
   syncAllTarget: SyncAllCandidates | null;
   setSyncAllTarget: (target: SyncAllCandidates | null) => void;
+  /** 大文件预检待确认项（ISS-04）：非空即打开五要素确认框，确认后带 `confirmLargeSessions` 重跑。 */
+  largeConfirmItems: NeedsConfirmItem[] | null;
+  confirmLargeSessions: () => void;
+  cancelLargeSessions: () => void;
   prepareUnify: (source: SessionGroupMemberDetail) => Promise<void>;
   confirmUnify: () => Promise<void>;
   syncSafeBatch: () => Promise<void>;
@@ -102,6 +109,8 @@ export function useSessionActions({
   const [syncAllTarget, setSyncAllTarget] = useState<SyncAllCandidates | null>(null);
   /** 插件侧「宿主运行中」的确认框：确认后执行 run（带 restart），取消则丢弃。 */
   const [restartPrompt, setRestartPrompt] = useState<{ actionLabel: string; run: () => Promise<void> } | null>(null);
+  /** 大文件预检确认状态机（ISS-04）：待确认项 + 「带 confirmLargeSessions 重跑」的闭包。 */
+  const large = useLargeSessionConfirm();
 
   /**
    * 预检：本次写入是否需要「关闭并重开」宿主。
@@ -162,7 +171,7 @@ export function useSessionActions({
         emitSyncToasts(report);
       } else {
         // 逐目标串行调用，把结果汇总成与单组报告同形的一份（`SyncToastReport` 是它的公共子集）。
-        const combined: Required<Pick<SyncToastReport, "synced" | "skipped" | "errors" | "needsRecovery">> = { synced: [], skipped: [], errors: [], needsRecovery: false };
+        const combined: Required<Pick<SyncToastReport, "synced" | "skipped" | "errors" | "needsRecovery" | "needsConfirm">> = { synced: [], skipped: [], errors: [], needsRecovery: false, needsConfirm: [] };
         for (const { target, preview, mode } of actions) {
           try {
             const report = await api.syncSessionGroupPair({
@@ -172,6 +181,7 @@ export function useSessionActions({
             combined.synced.push(...report.synced);
             combined.skipped.push(...report.skipped);
             combined.errors.push(...report.errors);
+            combined.needsConfirm.push(...(report.needsConfirm ?? []));
             combined.needsRecovery ||= Boolean(report.needsRecovery);
             if (report.needsRecovery) break;
           } catch (error) {
@@ -209,17 +219,34 @@ export function useSessionActions({
     await runSafeBatch(false);
   }
 
-  async function runSafeBatch(restart: boolean) {
+  async function runSafeBatch(restart: boolean, confirmLarge = false) {
     const currentDetail = detail.detail;
     if (!currentDetail?.safeSourceMemberId || actionBusy) return;
     setActionBusy(true);
     try {
-      const report = await api.syncSessionGroupSafeBatch(client, currentDetail.groupId, scope, restart);
+      const report = await api.syncSessionGroupSafeBatch(
+        client,
+        currentDetail.groupId,
+        scope,
+        restart,
+        confirmLarge,
+      );
+      // 大文件预检待确认（ISS-04/#111）：拦下并备好「带 confirmLargeSessions=true 重跑」的闭包；
+      // 用户确认才发第二次请求，取消不发请求、不写任何内容。
+      if (large.inspect(needsConfirmOf(report), () => void runSafeBatch(restart, true))) {
+        return;
+      }
       emitSyncToasts(report);
-      await detail.reloadSelectedGroup();
     } catch (error) {
       notifyFailure("批量同步失败", error);
     } finally {
+      // 失败/待确认也刷新一次详情：服务端重新计算后目标可能已不在落后集合，停留在旧快照会让
+      // 用户再点一次（#111 候选 2）。刷新失败不掩盖主错误、不弹两次错。
+      try {
+        await detail.reloadSelectedGroup();
+      } catch {
+        // 详情刷新失败由下一次打开详情自然重试
+      }
       setActionBusy(false);
     }
   }
@@ -254,13 +281,22 @@ export function useSessionActions({
    * 后端逐组重算来源并复核、只做安全快进，编辑器生命周期全程只关 / 开一次；这里只负责把
    * 结果讲清楚（成功、跳过原因、失败与待恢复）并刷新列表与已打开的详情。
    */
-  async function confirmSyncAll() {
-    const target = syncAllTarget;
-    if (!target || actionBusy) return;
+  async function runSyncAll(target: SyncAllCandidates, confirmLarge: boolean) {
     setActionBusy(true);
     try {
       const restart = client === "vscodeExt" || client === "jetbrains";
-      const report = await api.syncAllSessionGroupsSafe(client, target.groupIds, scope, restart);
+      const report = await api.syncAllSessionGroupsSafe(
+        client,
+        target.groupIds,
+        scope,
+        restart,
+        confirmLarge,
+      );
+      if (large.inspect(needsConfirmOf(report), () => void runSyncAll(target, true))) {
+        // 待确认时先收起跨组确认框，避免两层模态框重叠；确认后直接用捕获的 target 重跑。
+        setSyncAllTarget(null);
+        return;
+      }
       emitSyncToasts(report);
       setSyncAllTarget(null);
       await reloadGroups();
@@ -271,6 +307,12 @@ export function useSessionActions({
     } finally {
       setActionBusy(false);
     }
+  }
+
+  async function confirmSyncAll() {
+    const target = syncAllTarget;
+    if (!target || actionBusy) return;
+    await runSyncAll(target, false);
   }
 
   async function addMember() {
@@ -526,6 +568,9 @@ export function useSessionActions({
     setPruneTarget,
     syncAllTarget,
     setSyncAllTarget,
+    largeConfirmItems: large.blocked?.items ?? null,
+    confirmLargeSessions: large.confirm,
+    cancelLargeSessions: large.cancel,
     prepareUnify,
     confirmUnify,
     syncSafeBatch,

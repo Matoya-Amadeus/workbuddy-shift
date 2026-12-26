@@ -497,7 +497,12 @@ pub fn sync_safe_batch(
                 .map(str::to_string)
         })
         .collect::<Vec<_>>();
-    let mut combined = json!({ "client": client.as_str(), "groupId": group_id, "synced": [], "skipped": [], "errors": [], "needsRecovery": false, "temporaryFiles": [] });
+    if targets.is_empty() {
+        // 重新计算后已没有落后副本（页面停在旧快照）：明确报「没有需要同步的目标副本」，
+        // 不返回空报告让前端误弹「没有需要同步的副本」/ 静默成功（候选 2，#111）。
+        return Err("没有需要同步的目标副本".to_string());
+    }
+    let mut combined = json!({ "client": client.as_str(), "groupId": group_id, "synced": [], "skipped": [], "errors": [], "needsConfirm": [], "needsRecovery": false, "temporaryFiles": [] });
     // 准备阶段：全部目标的复核与凭据都在关闭编辑器之前完成（复核失败/不再安全快进的项照旧跳过），
     // 避免为注定失败的请求打断用户。
     let mut prepared = Vec::new();

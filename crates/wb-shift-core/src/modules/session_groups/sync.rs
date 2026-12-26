@@ -708,6 +708,9 @@ pub(super) fn pair_sync_report(
         "synced": inner.get("synced").cloned().unwrap_or(json!([])),
         "skipped": inner.get("skipped").cloned().unwrap_or(json!([])),
         "errors": inner.get("errors").cloned().unwrap_or(json!([])),
+        // 大文件预检待确认桶必须原样透传：聚合层丢掉它，前端会把「待确认」误当成
+        // 「没有需要同步的副本」并弹空态提示（#111）。旧/插件内核没有该键时补 `[]`。
+        "needsConfirm": inner.get("needsConfirm").cloned().unwrap_or(json!([])),
         "needsRecovery": inner.get("needsRecovery").cloned().unwrap_or(json!(false)),
         "temporaryFiles": inner.get("temporaryFiles").cloned().unwrap_or(json!([])),
     });
@@ -760,7 +763,13 @@ pub(super) fn merge_sync_report(into: &mut Value, item: Value) {
     let Value::Object(combined) = into else {
         return;
     };
-    for key in ["synced", "skipped", "errors", "temporaryFiles"] {
+    for key in [
+        "synced",
+        "skipped",
+        "errors",
+        "needsConfirm",
+        "temporaryFiles",
+    ] {
         let values = item
             .get(key)
             .and_then(Value::as_array)

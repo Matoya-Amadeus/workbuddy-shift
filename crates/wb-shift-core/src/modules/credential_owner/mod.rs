@@ -20,6 +20,9 @@
 
 mod gate;
 pub(crate) mod handoff;
+pub mod shadow;
+mod shadow_eval;
+mod shadow_model;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -34,6 +37,7 @@ pub use gate::{
     record_refresh_revoked, renewal_ownership_snapshot, save_renewal_role, switch_precondition,
     switch_precondition_with_handoff, OwnerLookup, RtBlock, RtGateDecision,
 };
+pub use shadow::write_owner_v2_shadow_report;
 pub use store::{
     account_key, account_row, inflight_marker_count, read_inflight_marker, read_owner_file,
     read_renewal_role, resolve_account, rt_jti_prefix, update_owner_file, write_renewal_role,

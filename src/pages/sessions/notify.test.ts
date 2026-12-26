@@ -315,3 +315,51 @@ describe("buildSyncToasts（待恢复的语气分级）", () => {
     ]);
   });
 });
+
+/**
+ * 大文件预检待确认（ISS-04 / #111）：`needsConfirm` 非空时副本尚未写入，既不是成功也不是
+ * 「没有需要同步的副本」——必须给 warning，且不得落进空态提示。
+ */
+describe("buildSyncToasts（大文件待确认）", () => {
+  const confirmItem = {
+    groupId: "g-1",
+    sizeBytes: 1_103_235_589,
+    estTime: "约 11 秒",
+    estMemPeakBytes: 68_951_850,
+    diskNeededBytes: 3_074_912_799,
+    interruptRisk: "中断后不会留下半截目标：下次会重新检查",
+    warnings: [],
+  };
+
+  it("needsConfirm 非空：出 warning 提示，且不再误报空态", () => {
+    const toasts = buildSyncToasts({ needsConfirm: [confirmItem] });
+
+    expect(toasts).toEqual([
+      {
+        tone: "warning",
+        title: "有 1 个大体积副本需要确认后同步",
+        description: "这些会话达到大文件预检阈值，本次尚未写入；确认后才能继续。",
+      },
+    ]);
+    expect(toasts.some((item) => item.title === "当前没有需要同步的副本")).toBe(false);
+  });
+
+  it("needsConfirm 为空数组 / 缺省：仍按空态提示（不影响旧后端）", () => {
+    expect(buildSyncToasts({ needsConfirm: [] })).toEqual([
+      { tone: "info", title: "当前没有需要同步的副本" },
+    ]);
+    expect(buildSyncToasts({})).toEqual([
+      { tone: "info", title: "当前没有需要同步的副本" },
+    ]);
+  });
+
+  it("待确认与其他结果并存：保留原有成功提示，不吞需求确认项", () => {
+    const toasts = buildSyncToasts({
+      synced: [{ groupId: "g-0" }],
+      needsConfirm: [confirmItem, { ...confirmItem, groupId: "g-2" }],
+    });
+
+    expect(toasts.map((item) => item.tone)).toEqual(["success", "warning"]);
+    expect(toasts[1]?.title).toBe("有 2 个大体积副本需要确认后同步");
+  });
+});

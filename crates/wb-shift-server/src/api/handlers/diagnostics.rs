@@ -120,7 +120,13 @@ pub(crate) async fn api_diagnostics_report(RawQuery(query): RawQuery) -> Respons
         query_param(query.as_deref(), "force").as_deref(),
         Some("1") | Some("true")
     );
-    let result = tokio::task::spawn_blocking(move || build_payload(locale, force)).await;
+    let result = tokio::task::spawn_blocking(move || {
+        let payload = build_payload(locale, force);
+        // #143 只读影子模式：WebUI 诊断导出时刷新独立影子输出，失败不影响报告。
+        let _ = wb_shift_core::modules::credential_owner::write_owner_v2_shadow_report();
+        payload
+    })
+    .await;
     match result {
         Ok(value) => json_ok(value),
         Err(error) => json_err(error.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
