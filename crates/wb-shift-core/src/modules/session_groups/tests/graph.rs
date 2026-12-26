@@ -366,7 +366,7 @@ fn merge_sync_report_merges_every_key_and_propagates_needs_recovery() {
 
 #[test]
 fn merge_sync_report_initializes_missing_key_instead_of_panicking() {
-    for key in ["synced", "skipped", "errors", "temporaryFiles"] {
+    for key in ["synced", "skipped", "errors", "needsConfirm", "temporaryFiles"] {
         let mut combined = combined_report();
         combined.as_object_mut().unwrap().remove(key);
         assert!(combined.get(key).is_none());
@@ -383,7 +383,7 @@ fn merge_sync_report_initializes_missing_key_instead_of_panicking() {
 
 #[test]
 fn merge_sync_report_replaces_null_key_with_merged_array() {
-    for key in ["synced", "skipped", "errors", "temporaryFiles"] {
+    for key in ["synced", "skipped", "errors", "needsConfirm", "temporaryFiles"] {
         let mut combined = combined_report();
         combined[key] = Value::Null;
         assert!(combined[key].is_null());

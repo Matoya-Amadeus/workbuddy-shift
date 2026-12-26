@@ -232,3 +232,103 @@ fn recompute_reads_twice_at_most_then_falls_back_to_skip() {
     assert_ne!(after, target_body_before);
     assert_ne!(after, incoming_text(&env, "sess-1", &target_id));
 }
+
+/// 来源会话状态翻转（正在聊的会话 `completed → working`）不该让正文同步判成
+/// 「归档状态已变化」过期（#111）；正文照常写入，目标状态保持原值。
+#[test]
+fn active_source_status_flip_does_not_stale_content_sync() {
+    let env = ready_env_with_status("recompute-status-flip");
+    let (group_id, token, target_id) = previewed_fast_forward(&env);
+    env.set_status("sess-1", "working");
+    let target_status_before = env.status_of(&target_id);
+
+    let report = sync(
+        &env,
+        "uid-b",
+        &[selection(&group_id, &token, SyncMode::FastForward)],
+    );
+    assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
+    assert!(
+        report["skipped"].as_array().unwrap().is_empty(),
+        "来源 status 翻转不得让正文同步过期：{report}"
+    );
+    assert_eq!(report["synced"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(
+        std::fs::read_to_string(env.body_path(&target_id)).unwrap(),
+        incoming_text(&env, "sess-1", &target_id)
+    );
+    assert_eq!(
+        env.status_of(&target_id),
+        target_status_before,
+        "正文同步不得改目标会话状态"
+    );
+}
+
+/// 状态翻转与来源追加同时发生时，仍走「仅来源内容变化」重算路径，不因 status 失配被拦。
+#[test]
+fn active_source_status_flip_with_append_still_recomputes() {
+    let env = ready_env_with_status("recompute-status-flip-append");
+    let (group_id, token, target_id) = previewed_fast_forward(&env);
+    append_records(&env.body_path("sess-1"), "sess-1", 3, 2);
+    env.set_status("sess-1", "working");
+
+    let report = sync(
+        &env,
+        "uid-b",
+        &[selection(&group_id, &token, SyncMode::FastForward)],
+    );
+    assert!(report["errors"].as_array().unwrap().is_empty(), "{report}");
+    assert_eq!(report["synced"].as_array().unwrap().len(), 1, "{report}");
+    let message = report["synced"][0]["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("已按最新内容重算（来源新增 2 条）"),
+        "{message}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(env.body_path(&target_id)).unwrap(),
+        incoming_text(&env, "sess-1", &target_id)
+    );
+}
+
+/// 已授权归档（凭据 `archive_action=Some`）或 `StatusOnly` 模式仍严格比对会话状态：
+/// 预览后来源状态变化必须跳过，不得把状态同步写出去。
+#[test]
+fn authorized_archive_still_rejects_status_drift() {
+    // ① StatusOnly 模式：预览快照是「来源 archived / 目标 completed」，之后来源变 working。
+    let env = ready_env_with_status("status-drift-status-only");
+    let (group_id, token, target_id) = archive_scene(&env, "completed");
+    env.set_status("sess-1", "working");
+    let report = sync(
+        &env,
+        "uid-b",
+        &[selection(&group_id, &token, SyncMode::StatusOnly)],
+    );
+    assert!(report["synced"].as_array().unwrap().is_empty(), "{report}");
+    let skipped = &report["skipped"][0];
+    assert_eq!(skipped["reasonCode"], REASON_PREVIEW_STALE, "{report}");
+    let message = skipped["message"].as_str().unwrap();
+    assert!(
+        message.contains("会话的归档状态已变化"),
+        "StatusOnly 仍须严格拦状态漂移：{message}"
+    );
+    assert_eq!(env.status_of(&target_id).as_deref(), Some("completed"));
+
+    // ② 正文模式但凭据已授权归档：同样不得放宽状态比对。
+    let env = ready_env_with_status("status-drift-ff-archive");
+    let (group_id, token, target_id) = fast_forward_archive_scene(&env, "completed");
+    env.set_status("sess-1", "working");
+    let report = sync(
+        &env,
+        "uid-b",
+        &[selection(&group_id, &token, SyncMode::FastForward)],
+    );
+    assert!(report["synced"].as_array().unwrap().is_empty(), "{report}");
+    let skipped = &report["skipped"][0];
+    assert_eq!(skipped["reasonCode"], REASON_PREVIEW_STALE, "{report}");
+    let message = skipped["message"].as_str().unwrap();
+    assert!(
+        message.contains("会话的归档状态已变化"),
+        "archive_action=Some 仍须严格拦状态漂移：{message}"
+    );
+    assert_eq!(env.status_of(&target_id).as_deref(), Some("completed"));
+}

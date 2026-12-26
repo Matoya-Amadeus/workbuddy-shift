@@ -100,3 +100,66 @@ fn merge_sync_report_keeps_blocking_over_retryable() {
         "没有子报告给出细分时不得凭空补一个：{combined}"
     );
 }
+
+/// 大文件待确认桶（`needsConfirm`）必须原样透传：聚合层丢掉它，前端会把「待确认」
+/// 误报成「当前没有需要同步的副本」（#111）。内核没给该键时补空数组。
+#[test]
+fn pair_sync_report_projects_needs_confirm() {
+    let mut kernel = kernel_report(false, None);
+    kernel["needsConfirm"] = json!([{
+        "groupId": "g-1",
+        "sizeBytes": 1_103_235_589_i64,
+        "estTime": "约 11 秒",
+        "estMemPeakBytes": 68_951_850_i64,
+        "diskNeededBytes": 3_074_912_799_i64,
+        "interruptRisk": "中断后不会留下半截目标：下次会重新检查",
+        "warnings": [],
+    }]);
+    let report = pair_sync_report(
+        SessionClient::Workbuddy,
+        "g-1",
+        "m-source",
+        "m-target",
+        &kernel,
+    );
+    assert_eq!(
+        report["needsConfirm"].as_array().map(Vec::len),
+        Some(1),
+        "待确认项不得被单对报告投影丢掉：{report}"
+    );
+    assert_eq!(
+        report["needsConfirm"][0]["sizeBytes"],
+        json!(1_103_235_589_i64),
+        "{report}"
+    );
+
+    // 内核没给（插件内核 / 旧后端）时补空数组，不凭空造待确认项。
+    let empty = pair_sync_report(
+        SessionClient::VscodeExt,
+        "g-2",
+        "m-source",
+        "m-target",
+        &kernel_report(false, None),
+    );
+    assert_eq!(empty["needsConfirm"], json!([]), "{empty}");
+}
+
+/// 聚合（逐目标合并）：多个目标的待确认项都要保留，缺键/空值槽位也能补成数组。
+#[test]
+fn merge_sync_report_keeps_needs_confirm_items() {
+    let mut combined = kernel_report(false, None);
+    combined.as_object_mut().unwrap().remove("needsConfirm");
+    assert!(combined.get("needsConfirm").is_none());
+
+    let mut first = kernel_report(false, None);
+    first["needsConfirm"] = json!([{"groupId": "g-1", "targetMemberId": "m-1"}]);
+    let mut second = kernel_report(false, None);
+    second["needsConfirm"] = json!([{"groupId": "g-1", "targetMemberId": "m-2"}]);
+    merge_sync_report(&mut combined, first);
+    merge_sync_report(&mut combined, second);
+
+    let items = combined["needsConfirm"].as_array().expect("needsConfirm 必须是数组");
+    assert_eq!(items.len(), 2, "两个目标的待确认项都应保留：{combined}");
+    assert_eq!(items[0]["targetMemberId"], json!("m-1"), "{combined}");
+    assert_eq!(items[1]["targetMemberId"], json!("m-2"), "{combined}");
+}

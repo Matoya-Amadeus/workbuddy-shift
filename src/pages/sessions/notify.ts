@@ -1,6 +1,6 @@
 import { toast } from "sonner";
 
-import type { SessionGroupClient, SessionSyncNotAttemptedItem, WbVariant } from "@/lib/types";
+import type { NeedsConfirmItem, SessionGroupClient, SessionSyncNotAttemptedItem, WbVariant } from "@/lib/types";
 import { variantLabel } from "@/lib/variant";
 
 /**
@@ -35,6 +35,11 @@ export interface SyncToastReport {
   skipped?: unknown[];
   errors?: { error: string }[];
   needsRecovery?: boolean;
+  /**
+   * ≥1GiB 大文件预检的待确认项（ISS-04）：非空表示本次有副本**尚未写入**，需用户确认后
+   * 带 `confirmLargeSessions` 重跑。缺省（插件内核 / 旧后端）按空处理；不得把它当成空态。
+   */
+  needsConfirm?: NeedsConfirmItem[];
   /**
    * `needsRecovery` 为真时的细分口径（与切号对话框的 `sessionSync.recoveryKind` 同一契约）：
    *
@@ -79,6 +84,7 @@ export function buildSyncToasts(report: SyncToastReport, targetName?: string): S
   const groups = report.groups ?? [];
   const skippedGroups = report.skippedGroups ?? [];
   const notAttempted = report.notAttempted ?? [];
+  const needsConfirm = report.needsConfirm ?? [];
   const editorLabel = report.client === "jetbrains" ? "JetBrains IDE" : "VS Code";
   const restartHint = report.restartedVariants?.length
     ? `，已重新打开 ${report.restartedVariants.map(variantLabel).join("、")}`
@@ -169,12 +175,23 @@ export function buildSyncToasts(report: SyncToastReport, targetName?: string): S
       description: report.editorError,
     });
   }
+  if (needsConfirm.length > 0) {
+    // 大文件预检待确认：这不是失败也不是「没东西可同步」——副本尚未写入，等用户在确认框
+    // 决定（点「仍然继续」才带 `confirmLargeSessions=true` 重跑）。没有确认入口的场景
+    // （例如跨组批量）至少要把「需要确认」说清楚，不能落进下面的空态。
+    toasts.push({
+      tone: "warning",
+      title: `有 ${needsConfirm.length} 个大体积副本需要确认后同步`,
+      description: "这些会话达到大文件预检阈值，本次尚未写入；确认后才能继续。",
+    });
+  }
   if (
     synced === 0 &&
     skipped === 0 &&
     skippedGroups.length === 0 &&
     notAttempted.length === 0 &&
     errors.length === 0 &&
+    needsConfirm.length === 0 &&
     !report.needsRecovery
   ) {
     toasts.push({ tone: "info", title: "当前没有需要同步的副本" });

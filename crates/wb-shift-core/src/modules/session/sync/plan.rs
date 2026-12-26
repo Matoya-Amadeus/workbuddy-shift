@@ -706,7 +706,10 @@ pub(in crate::modules::session) fn plan_sync_selection_with_hook(
     // 比较口径必须与预览一致（同组 id 集合遮蔽，issue #46 / #49）：只用单侧口径时，
     // 副本 `_meta` 里的源 id 会让复核重新判成 diverge，于是「预览可同步 → 执行被跳过」。
     let mut state = observe_live(source_paths, paths, group, source_member, target_member);
-    let mismatches = session_link::verify_preview(&token, &state.live);
+    // 正文同步（非 `StatusOnly` 且凭据未授权归档）不看会话行 status 的瞬时翻转：
+    // 正在聊的来源会话在 working ↔ completed 间切换，不该把正文同步判成「归档状态已变化」。
+    let live_for_check = binding_for_comparison(&token.binding, &state.live, selection.mode);
+    let mismatches = session_link::verify_preview(&token, &live_for_check);
     // 本次是否因为「只有来源变了」重算过一次；`Some(n)` 里的 n 是来源新增的记录数，
     // 既用于跳过文案，也用于成功报告的标注。**只赋一次**：这里没有循环、没有递归。
     let mut recomputed: Option<usize> = None;
@@ -719,17 +722,19 @@ pub(in crate::modules::session) fn plan_sync_selection_with_hook(
         // `StatusOnly` 不参与重算：它正文零写入，来源追加与它无关，而按新判定重走归档
         // 门禁会把原本「跳过 + 请重新检查」变成「拒绝」，反而是行为回退。
         if selection.mode == SyncMode::StatusOnly
-            || !source_only_content_drift(&token.binding, &state)
+            || !source_only_content_drift(&token.binding, &state, selection.mode)
         {
             return skip(stale_preview_message(&token.binding, &mismatches, &state));
         }
         // 唯一的一次重算：重读两侧与基线，用新快照重新判定。
         between_reads();
         let fresh = observe_live(source_paths, paths, group, source_member, target_member);
-        if !source_only_content_drift(&token.binding, &fresh) {
+        if !source_only_content_drift(&token.binding, &fresh, selection.mode) {
             // 重算后仍失配（目标也变了 / 内容变得不可验证 / 基线或组变了）：回到原跳过路径，
             // 不重试、不追赶活跃会话。
-            let fresh_mismatches = session_link::verify_preview(&token, &fresh.live);
+            let fresh_for_check =
+                binding_for_comparison(&token.binding, &fresh.live, selection.mode);
+            let fresh_mismatches = session_link::verify_preview(&token, &fresh_for_check);
             return skip(stale_preview_message(
                 &token.binding,
                 &fresh_mismatches,
@@ -1135,6 +1140,32 @@ fn observe_live(
     }
 }
 
+/// 供预览凭据比对的实时绑定：本次只同步正文（非 `StatusOnly`）且预览未授权归档动作时，
+/// 会话行的 `status` 与 `archive_action` 不参与「预览是否过期」判定。
+///
+/// 正在聊天的来源会话其 `sessions.status` 会在 `working ↔ completed` 之间来回切换
+/// （每轮对话结束写 `completed`、下一轮提问写 `working`），而正文同步根本不写状态/归档。
+/// 把这种瞬时状态当作「归档状态已变化」会让用户点同步必被跳过（#111）：正文一个字节都
+/// 没写，却报「检查结果已失效：会话的归档状态已变化」。
+///
+/// 真正要写状态/归档（`StatusOnly`，或凭据已授权 `archive_action`）时仍逐项严格比对；
+/// 写盘前的归档资格门禁照旧读取实时状态，不沿用这里的对齐值。
+fn binding_for_comparison(
+    expected: &PreviewBinding,
+    live: &PreviewBinding,
+    mode: SyncMode,
+) -> PreviewBinding {
+    if mode == SyncMode::StatusOnly || expected.archive_action.is_some() {
+        return live.clone();
+    }
+    PreviewBinding {
+        source_status: expected.source_status.clone(),
+        target_status: expected.target_status.clone(),
+        archive_action: expected.archive_action.clone(),
+        ..live.clone()
+    }
+}
+
 /// 凭据与实时绑定除「来源侧内容摘要」外是否逐项相同。
 ///
 /// 特意**排除** `verdict`：来源追加内容后判定会被重算（fastForward 仍可能是 fastForward，
@@ -1172,11 +1203,16 @@ fn source_content_drifted(expected: &PreviewMemberBinding, live: &PreviewMemberB
 /// 三条同时成立才算：①两侧正文都可验证（否则没有可执行的计划）；②除来源内容摘要外，
 /// 组结构、目标绑定、基线、冻结的归档状态全部与凭据一致；③来源内容确实变了。
 /// 目标侧变化、基线失效、成员替换都不在此列——那是真冲突与不可验证，必须继续拦。
-fn source_only_content_drift(expected: &PreviewBinding, state: &LiveSyncState) -> bool {
+fn source_only_content_drift(
+    expected: &PreviewBinding,
+    state: &LiveSyncState,
+    mode: SyncMode,
+) -> bool {
+    let live = binding_for_comparison(expected, &state.live, mode);
     matches!(state.source_content, ContentState::Ready(_))
         && matches!(state.target_content, ContentState::Ready(_))
-        && binding_matches_except_source_content(expected, &state.live)
-        && source_content_drifted(&expected.source, &state.live.source)
+        && binding_matches_except_source_content(expected, &live)
+        && source_content_drifted(&expected.source, &live.source)
 }
 
 /// 来源侧变化该怎么向用户说：追加了 N 条时给条数，否则只说「有变化」。

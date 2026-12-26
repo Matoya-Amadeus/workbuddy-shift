@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { DemoAction } from "@/components/demo-action";
+import { LargeSessionConfirmDialog } from "@/components/switch-account-dialog/large-session-confirm-dialog";
 import { GroupDetailPanel } from "@/components/session-group-detail";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -494,6 +495,13 @@ function SessionsPageContent({ clients }: { clients: SessionClientEntry[] }) {
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>
+      {/* ≥1GiB 大文件预检二次确认（ISS-04 / #111）：五要素确认框，确认才带 confirmLargeSessions 重跑。 */}
+      <LargeSessionConfirmDialog
+        items={actions.largeConfirmItems}
+        busy={actions.actionBusy}
+        onCancel={actions.cancelLargeSessions}
+        onConfirm={actions.confirmLargeSessions}
+      />
     </div>
   );
 }
