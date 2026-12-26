@@ -209,7 +209,12 @@ pub async fn export_diagnostics(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        diagnostics::save_report(&path, &text)
+        let saved = diagnostics::save_report(&path, &text);
+        if saved.is_ok() {
+            // #143 只读影子模式：仅在诊断导出成功时刷新影子输出，不影响导出结果。
+            let _ = wb_shift_core::modules::credential_owner::write_owner_v2_shadow_report();
+        }
+        saved
     })
     .await
     .map_err(|error| format!("导出任务失败：{error}"))?
