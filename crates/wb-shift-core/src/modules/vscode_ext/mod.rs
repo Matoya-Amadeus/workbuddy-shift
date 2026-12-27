@@ -142,6 +142,70 @@ fn account_entry_key(entry: &Value) -> Option<&str> {
         })
 }
 
+/// 从 `auth_raw` 取一个非空字符串字段（原生 secret 的 `sessionState` / `scope` / `domain`
+/// 等来自 OAuth `auth` 响应；与 CN / 国际版 IDE 注入同口径）。
+fn auth_raw_str(acc: &Value, key: &str) -> Option<String> {
+    acc.pointer("/auth_raw")
+        .and_then(|raw| raw.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn normalize_ts_ms(ts: i64) -> i64 {
+    if ts > 0 && ts < 100_000_000_000 {
+        ts.saturating_mul(1000)
+    } else {
+        ts
+    }
+}
+
+/// 账号库里的 refresh token 绝对到期时间（毫秒）：顶层 → `auth_raw` → `refreshedAt` + `refreshExpiresIn`。
+fn refresh_expires_at_of(acc: &Value) -> Option<i64> {
+    acc.get("refreshExpiresAt")
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            acc.pointer("/auth_raw/refreshExpiresAt")
+                .and_then(Value::as_i64)
+        })
+        .map(normalize_ts_ms)
+        .or_else(|| {
+            let last = normalize_ts_ms(acc.get("refreshedAt").and_then(Value::as_i64)?);
+            let secs = acc
+                .pointer("/auth_raw/refreshExpiresIn")
+                .and_then(Value::as_i64)?;
+            Some(last.saturating_add(secs.saturating_mul(1000)))
+        })
+}
+
+/// 与 #136 的 CN / 国际版 IDE 注入同口径：`expiresIn` / `refreshExpiresIn` 是相对
+/// `lastRefreshTime` 的有效期秒数（不是绝对时间戳），缺失时用官方默认值。
+fn auth_timing(acc: &Value) -> (i64, i64) {
+    let expires_in = acc
+        .pointer("/auth_raw/expiresIn")
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+        .unwrap_or(2_419_200);
+    let refresh_expires_in = acc
+        .pointer("/auth_raw/refreshExpiresIn")
+        .and_then(Value::as_i64)
+        .filter(|v| *v > 0)
+        .unwrap_or(2_591_999);
+    (expires_in, refresh_expires_in)
+}
+
+/// `auth.lastRefreshTime`：用账号库的 `refreshedAt`（秒级归一为毫秒、未来时间钳到当前时间，
+/// 缺省退回当前时间），不每次构建都写 `now_ms()`。
+fn last_refresh_time(acc: &Value, now: i64) -> i64 {
+    acc.get("refreshedAt")
+        .and_then(Value::as_i64)
+        .map(normalize_ts_ms)
+        .filter(|ts| *ts > 0)
+        .map(|ts| ts.min(now))
+        .unwrap_or(now)
+}
+
 /// 构造写入 VS Code 扩展 secret 的会话 JSON（merge 策略）。
 ///
 /// 先以既有明文为底（保留 `accounts[]` / `auth` 等扩展私有字段），仅覆盖账号身份相关的
@@ -153,11 +217,16 @@ pub fn build_ext_session_json(acc: &Value, existing: Option<&str>) -> String {
         get_str(acc, "domain").unwrap_or_default().as_str(),
         account::variant_of(acc),
     );
+    let auth_domain = auth_raw_str(acc, "domain").unwrap_or_else(|| domain.clone());
     let refresh_token = get_str(acc, "refresh_token").unwrap_or_default();
     let access_token = get_str(acc, "access_token").unwrap_or_default();
-    let token_type = get_str(acc, "token_type").unwrap_or_else(|| "Bearer".to_string());
+    let token_type = get_str(acc, "token_type")
+        .or_else(|| auth_raw_str(acc, "tokenType"))
+        .unwrap_or_else(|| "Bearer".to_string());
     let expires_at = acc.get("expiresAt").and_then(|v| v.as_i64()).unwrap_or(0);
-    let refresh_expires_at = acc.get("refreshExpiresAt").and_then(|v| v.as_i64());
+    let (expires_in, refresh_expires_in) = auth_timing(acc);
+    let refresh_expires_at = refresh_expires_at_of(acc);
+    let now = now_ms();
 
     let mut root: serde_json::Map<String, Value> = existing
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
@@ -180,12 +249,10 @@ pub fn build_ext_session_json(acc: &Value, existing: Option<&str>) -> String {
     auth.insert("accessToken".to_string(), json!(access_token));
     auth.insert("refreshToken".to_string(), json!(refresh_token));
     auth.insert("tokenType".to_string(), json!(token_type));
-    auth.insert("domain".to_string(), json!(domain));
+    auth.insert("domain".to_string(), json!(auth_domain));
     auth.insert("expiresAt".to_string(), json!(expires_at));
-    // 注：`expiresIn` / `refreshExpiresIn` 刻意沿用写绝对时间的既有写法，与线上已验证的
-    // CN IDE 实现（`codebuddy_cn_ide::build_session_json`）保持一致，不在本次修正。
-    auth.insert("expiresIn".to_string(), json!(expires_at));
-    auth.insert("refreshExpiresIn".to_string(), json!(0));
+    auth.insert("expiresIn".to_string(), json!(expires_in));
+    auth.insert("refreshExpiresIn".to_string(), json!(refresh_expires_in));
     match refresh_expires_at {
         // 账号库优先
         Some(value) => {
@@ -197,7 +264,18 @@ pub fn build_ext_session_json(acc: &Value, existing: Option<&str>) -> String {
         }
         None => {}
     }
-    auth.insert("lastRefreshTime".to_string(), json!(now_ms()));
+    auth.insert(
+        "lastRefreshTime".to_string(),
+        json!(last_refresh_time(acc, now)),
+    );
+    // 原生 secret 的 auth 带 sessionState / scope（来自 auth_raw）；缺失时不写该键，
+    // 保留既有 auth 的扩展私有值，不伪造 null / 空串。
+    if let Some(session_state) = auth_raw_str(acc, "sessionState") {
+        auth.insert("sessionState".to_string(), json!(session_state));
+    }
+    if let Some(scope) = auth_raw_str(acc, "scope") {
+        auth.insert("scope".to_string(), json!(scope));
+    }
 
     root.insert("id".to_string(), json!(PAYLOAD_ID));
     root.insert("token".to_string(), json!(access_token));
