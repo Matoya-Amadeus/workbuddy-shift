@@ -487,7 +487,7 @@ fn row_summary(session_id: &str) -> Option<(String, String, i64)> {
         let project = if !display.is_empty() && !generated {
             display.to_string()
         } else {
-            let hash = super::conversations::stable_workspace_hash(&workspace_key);
+            let hash = crate::modules::vscode_session::stable_workspace_hash(&workspace_key);
             if workspace_key.trim().is_empty() {
                 String::new()
             } else {

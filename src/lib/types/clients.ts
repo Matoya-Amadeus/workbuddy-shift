@@ -306,9 +306,10 @@ export interface VscodeSession {
   hasHistory: boolean;
   /**
    * 会话所在存储：缺省 = 旧目录树（`history/<工作区>/index.json`）；
-   * `"db"` = 新版 IDE 写进 CLI 会话库（`~/.codebuddy/codebuddy.db`）的会话。
+   * `"db"` = 新版 IDE 写进 CLI 会话库（`~/.codebuddy/codebuddy.db`）的会话，
+   * 或 VS Code 插件 5.x 写进按账号会话库（`Data/<uid>/VSCode/codebuddy.db`）的会话。
    *
-   * 新版会话的正文是与终端 CLI 共用的 JSONL，复制时只改会话库里的账号归属，不搬文件。
+   * 新版会话的正文是与终端 CLI 共用的 JSONL（`~/.codebuddy/projects/*.jsonl`）。
    */
   store?: "legacy" | "db";
   /**

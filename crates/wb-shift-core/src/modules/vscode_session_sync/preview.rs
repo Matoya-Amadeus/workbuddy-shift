@@ -242,12 +242,12 @@ fn masked_content_of(
     conversation_id: &str,
     mask: &session_link::GroupMask,
 ) -> ContentState {
-    match context.dir_of(uid, conversation_id) {
-        Some(dir) => {
-            vscode_session_link::read_session_content_masking(&dir, conversation_id, mask.ids())
-        }
-        None => ContentState::Missing,
-    }
+    context.content_of_masked(uid, conversation_id, mask.ids())
+}
+
+/// 32 位小写 hex 会话 id（4.x 旧会话 id 形态；5.x 新会话是 UUID）。
+fn is_hex32_session_id(session_id: &str) -> bool {
+    session_id.len() == 32 && session_id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// 单个关联组的预览项（形状对齐 WorkBuddy 侧 `preview_group_item`）。
@@ -307,26 +307,63 @@ pub(super) fn preview_group_item(context: &SyncContext<'_>, group: &LinkGroup) -
         &mask,
     );
     let decision = session_link::decide_sync(&source_content, &target_content, &baseline);
-    let reason = decision.reason.clone();
-    let modes: Vec<&str> = decision
-        .verdict
-        .available_modes()
-        .iter()
-        .map(|mode| mode.as_str())
-        .collect();
-    // Ahead stays unavailable in ordinary sync; group unification needs a verified
-    // token for its separate explicit overwrite mode.
-    let actionable = !modes.is_empty() || decision.verdict == SyncVerdict::Ahead;
+    // 阶段①只读：插件 5.x 会话库（共用 JSONL）只支持列表与预览，不开放任何写入模式；
+    // 复制 / 关联 / 增量同步随后续小 PR 落地后再按真实判定给出可勾选模式。
+    let db_sessions: Vec<&str> = [
+        (&context.source_uid, &source_member.session_id),
+        (&context.target_uid, &target_member.session_id),
+    ]
+    .into_iter()
+    .filter(|(uid, session_id)| context.is_plugin_db_session(uid, session_id))
+    .map(|(_, session_id)| session_id.as_str())
+    .collect();
+    let readonly_db = !db_sessions.is_empty();
+    let (verdict, reason, modes, actionable, default_checked) = if readonly_db {
+        // 旧 4.x 会话在 5.x 里继续使用后会转成 `cbc` JSONL（同 id 旧目录更旧）：读侧已按
+        // JSONL 取正文，写路径仍是旧目录树，阶段①不能开放写入，文案与 5.x 新会话区分。
+        let migrated_legacy = db_sessions
+            .iter()
+            .any(|session_id| is_hex32_session_id(session_id));
+        let reason = if migrated_legacy {
+            "该组有成员已转为插件 5.x JSONL 正文（旧 4.x 会话继续使用），增量同步将在后续版本支持"
+        } else {
+            "VS Code 插件 5.x 会话库当前仅支持列表与预览，复制与同步将在后续版本支持"
+        };
+        (
+            SyncVerdict::Unknown,
+            reason.to_string(),
+            Vec::new(),
+            false,
+            false,
+        )
+    } else {
+        let modes: Vec<&str> = decision
+            .verdict
+            .available_modes()
+            .iter()
+            .map(|mode| mode.as_str())
+            .collect();
+        // Ahead stays unavailable in ordinary sync; group unification needs a verified
+        // token for its separate explicit overwrite mode.
+        let actionable = !modes.is_empty() || decision.verdict == SyncVerdict::Ahead;
+        (
+            decision.verdict,
+            decision.reason.clone(),
+            modes,
+            actionable,
+            decision.default_checked,
+        )
+    };
 
     let mut item = json!({
         "groupId": group.id,
         "title": title,
         "cwd": "",
-        "verdict": decision.verdict.as_str(),
+        "verdict": verdict.as_str(),
         "extraA": decision.extra_a,
         "extraB": decision.extra_b,
         "common": decision.common,
-        "defaultChecked": decision.default_checked,
+        "defaultChecked": default_checked,
         "availableModes": modes,
         "reason": reason.clone(),
         "recordCount": {

@@ -29,13 +29,41 @@ pub(crate) fn session_location_and_content(
     uid: &str,
     conversation_id: &str,
 ) -> Option<SessionLocation> {
-    let index = conversation_index(spec, root, uid);
-    let locator = index.get(conversation_id)?;
-    let dir = conversation_dir(spec, root, uid, locator, conversation_id);
+    let projects = if spec == VSCODE_STORE {
+        vscode_session::plugin_db::default_projects_root()
+    } else {
+        None
+    };
+    session_location_and_content_with_projects(
+        spec,
+        root,
+        uid,
+        conversation_id,
+        projects.as_deref(),
+    )
+}
+
+/// [`session_location_and_content`] 的可测内核：显式传入插件 5.x 正文根。
+pub(crate) fn session_location_and_content_with_projects(
+    spec: SessionStoreSpec,
+    root: &Path,
+    uid: &str,
+    conversation_id: &str,
+    projects: Option<&Path>,
+) -> Option<SessionLocation> {
+    let scan = conversation_index_scan_with_projects(spec, root, uid, projects);
+    let locator = scan.locators.get(conversation_id)?;
+    let content = match &locator.content {
+        LocatorContent::Jsonl(path) => session_link::read_content_snapshot(path, conversation_id),
+        LocatorContent::HistoryDir => {
+            let dir = conversation_dir(spec, root, uid, locator, conversation_id);
+            vscode_session_link::read_session_content(&dir, conversation_id)
+        }
+    };
     Some(SessionLocation {
         project_key: locator.project_key.clone(),
         workspace_hash: locator.workspace_hash.clone(),
-        content: vscode_session_link::read_session_content(&dir, conversation_id),
+        content,
     })
 }
 
@@ -71,11 +99,44 @@ impl SyncContext<'_> {
     }
 
     /// 会话内容状态；索引里找不到该会话（被删除/改归属）时按 `Missing`（判定侧得到 unknown）。
+    ///
+    /// 按定位的正文来源分派：旧目录树读 `history/<桶>/<id>/`，插件 5.x `cbc` 行读共用 JSONL。
     pub(super) fn content_of(&self, uid: &str, conversation_id: &str) -> ContentState {
-        match self.dir_of(uid, conversation_id) {
-            Some(dir) => vscode_session_link::read_session_content(&dir, conversation_id),
-            None => ContentState::Missing,
+        self.content_of_masked(uid, conversation_id, &[])
+    }
+
+    /// [`Self::content_of`] + 同组其它成员 id 遮蔽（比较口径，issue #46 / #49）。
+    pub(super) fn content_of_masked(
+        &self,
+        uid: &str,
+        conversation_id: &str,
+        sibling_ids: &[String],
+    ) -> ContentState {
+        let Some(locator) = self.locator_of(uid, conversation_id) else {
+            return ContentState::Missing;
+        };
+        match &locator.content {
+            LocatorContent::Jsonl(path) => {
+                session_link::read_content_snapshot_masking(path, conversation_id, sibling_ids)
+            }
+            LocatorContent::HistoryDir => {
+                let dir = conversation_dir(self.spec, self.root, uid, locator, conversation_id);
+                vscode_session_link::read_session_content_masking(
+                    &dir,
+                    conversation_id,
+                    sibling_ids,
+                )
+            }
         }
+    }
+
+    /// 该会话是否来自插件 5.x 会话库的共用 JSONL（阶段①只读：写路径尚未支持）。
+    pub(super) fn is_plugin_db_session(&self, uid: &str, conversation_id: &str) -> bool {
+        matches!(
+            self.locator_of(uid, conversation_id)
+                .map(|locator| &locator.content),
+            Some(LocatorContent::Jsonl(_))
+        )
     }
 
     /// 某账号某会话的定位信息（工作区 hash + 标题）。

@@ -30,6 +30,7 @@
 //! **不得**为每个待判定的会话单独 `is_dir()`：管理页一次可能判几十上百个会话。
 
 use super::*;
+use std::collections::HashMap;
 
 /// 会话在客户端数据里的定位信息：所属项目段、工作区桶与展示标题。
 ///
@@ -42,6 +43,17 @@ pub(super) struct ConversationLocator {
     /// 项目段：`Uid` 语义 = 账号 uid；`ProjectKey` 语义 = 项目 key（未打开项目时退化成 uid）。
     pub(super) project_key: String,
     pub(super) title: String,
+    /// 正文来源：旧目录树 `history/<桶>/<id>/`，或插件 5.x 的共用 JSONL 文件。
+    pub(super) content: LocatorContent,
+}
+
+/// 正文来源（阶段①只读口径，不决定写路径）。
+#[derive(Debug, Clone)]
+pub(super) enum LocatorContent {
+    /// 旧目录树：`history/<工作区桶>/<id>/index.json` + `messages/*.json`。
+    HistoryDir,
+    /// 插件 5.x `cbc` 行：`~/.codebuddy/projects/*/<id>.jsonl`（忽略同 id 的旧目录）。
+    Jsonl(PathBuf),
 }
 
 /// 工作区索引的可用性四态（见模块注释）。
@@ -76,6 +88,9 @@ pub(super) struct ConversationIndexScan {
     pub(super) parsed: usize,
     /// `会话 id → 定位信息`。
     pub(super) locators: BTreeMap<String, ConversationLocator>,
+    /// 插件 5.x `cbc` 行在库里、但共用 JSONL 正文缺失的「幽灵 id」：按分派口径
+    /// 不得回落到同 id 的旧 `history/` 目录，因此显式压掉目录证据。
+    pub(super) db_ghosts: BTreeSet<String>,
     /// 磁盘上**确实存在**的会话目录名（`history/<workspaceHash>/<conversationId>/`）。
     ///
     /// 与 [`Self::locators`] 同一次遍历收集（进每个工作区目录时 `read_dir` 一次）：
@@ -106,6 +121,9 @@ impl ConversationIndexScan {
     ///
     /// 这是「会话存在」的正向证据，与索引四态无关：四态只决定「未命中」能不能当作消失。
     pub(super) fn holds(&self, session_id: &str) -> bool {
+        if self.db_ghosts.contains(session_id) {
+            return false;
+        }
         self.locators.contains_key(session_id) || self.session_dirs.contains(session_id)
     }
 }
@@ -125,7 +143,23 @@ pub(super) fn conversation_index_scan(
     root: &Path,
     uid: &str,
 ) -> ConversationIndexScan {
+    let projects = if spec == VSCODE_STORE {
+        vscode_session::plugin_db::default_projects_root()
+    } else {
+        None
+    };
+    conversation_index_scan_with_projects(spec, root, uid, projects.as_deref())
+}
+
+/// [`conversation_index_scan`] 的可测内核：显式传入插件 5.x 正文根。
+pub(super) fn conversation_index_scan_with_projects(
+    spec: SessionStoreSpec,
+    root: &Path,
+    uid: &str,
+    projects: Option<&Path>,
+) -> ConversationIndexScan {
     let mut scan = ConversationIndexScan::default();
+    let mut dir_locations: HashMap<String, (String, String)> = HashMap::new();
     for scope in vscode_session::history_scopes_in(spec, root, uid) {
         let history = &scope.history_root;
         if !history.is_dir() {
@@ -143,8 +177,18 @@ pub(super) fn conversation_index_scan(
             .filter(|path| path.is_dir())
             .collect();
         for ws_dir in workspaces {
+            let workspace_hash = ws_dir
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+                .unwrap_or_default();
             // 目录证据与索引解析共用这一次遍历：会话条目可能缺失，目录还在就说明会话存在。
-            collect_session_dirs(&ws_dir, &mut scan.session_dirs);
+            collect_session_dirs(
+                &ws_dir,
+                &scope.project_key,
+                &workspace_hash,
+                &mut scan.session_dirs,
+                &mut dir_locations,
+            );
             let index_path = ws_dir.join("index.json");
             // **分母只统计含 `index.json` 的工作区**：目录在却没有索引文件，通常是客户端正常
             // 状态（空工作区 / 尚未写入）。把它算进分母会让 `parsed < 分母` 永远成立，该客户端
@@ -162,10 +206,6 @@ pub(super) fn conversation_index_scan(
             };
             // 只有「读到并解析成数组」才算这份索引用得上：空数组也算（客户端确实没有会话）。
             scan.parsed += 1;
-            let workspace_hash = ws_dir
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
             for conversation in conversations {
                 let Some(id) = conversation
                     .get("id")
@@ -188,11 +228,84 @@ pub(super) fn conversation_index_scan(
                         workspace_hash: workspace_hash.clone(),
                         project_key: scope.project_key.clone(),
                         title,
+                        content: LocatorContent::HistoryDir,
                     });
             }
         }
     }
+    merge_plugin_db_locators(spec, root, uid, projects, &mut scan, &dir_locations);
     scan
+}
+
+/// 把插件 5.x 会话库行并入定位表（只读；非 VSCODE_STORE 或无库时零改动）。
+///
+/// - `cbc`：正文读共用 JSONL；正文缺失时不落入定位表并压掉同 id 的旧目录证据（不伪造内容）；
+/// - `codebuddy-ide-4` 等旧行：正文仍读旧目录树，标题等展示元数据以 DB 行为准；
+///   旧目录/索引都缺失的「幽灵行」不加入定位表（保留在列表里但 `hasHistory=false`）。
+fn merge_plugin_db_locators(
+    spec: SessionStoreSpec,
+    root: &Path,
+    uid: &str,
+    projects: Option<&Path>,
+    scan: &mut ConversationIndexScan,
+    dir_locations: &HashMap<String, (String, String)>,
+) {
+    if spec != VSCODE_STORE || !vscode_session::is_safe_uid(uid) {
+        return;
+    }
+    let Some(db) = vscode_session::plugin_db::db_path_in(spec, root, uid) else {
+        return;
+    };
+    let rows = vscode_session::plugin_db::load_rows_in(&db, uid);
+    if rows.is_empty() {
+        return;
+    }
+    let bodies = vscode_session::plugin_db::body_index(projects);
+    let existing_buckets = vscode_session::plugin_db::history_bucket_names(spec, root, uid);
+    for row in rows {
+        if row.is_cbc() {
+            // 存量 4.x 关联组保护（评审口径）：`cbc` + 32 位 hex 且旧 `history/` 目录/索引
+            // 仍在的会话，在阶段①按 v0.10.8 行为继续读旧目录（可写 / 可同步）。不能被 DB
+            // 合并改成 JSONL 只读，也不更新旧定位的标题，等阶段③统一切 JSONL 同步。
+            let legacy_location =
+                scan.locators.contains_key(&row.id) || dir_locations.contains_key(&row.id);
+            if vscode_session::is_hex32(&row.id) && legacy_location {
+                continue;
+            }
+            if vscode_session::plugin_db::body_available(&bodies, &row.id) {
+                if let Some(body) = bodies.get(&row.id) {
+                    scan.locators.insert(
+                        row.id.clone(),
+                        ConversationLocator {
+                            workspace_hash: row.workspace_hash(&existing_buckets),
+                            project_key: uid.to_string(),
+                            title: row.title.clone(),
+                            content: LocatorContent::Jsonl(body.clone()),
+                        },
+                    );
+                }
+            } else {
+                // 正文缺失：不伪造、也不回落到同 id 的旧 history 目录。
+                scan.locators.remove(&row.id);
+                scan.db_ghosts.insert(row.id.clone());
+            }
+            continue;
+        }
+        if let Some(locator) = scan.locators.get_mut(&row.id) {
+            // 展示元数据以 DB 行为准（custom_title / last_message_at 可能比目录树新）。
+            locator.title = row.title.clone();
+        } else if let Some((workspace_hash, project_key)) = dir_locations.get(&row.id) {
+            scan.locators.insert(
+                row.id.clone(),
+                ConversationLocator {
+                    workspace_hash: workspace_hash.clone(),
+                    project_key: project_key.clone(),
+                    title: row.title.clone(),
+                    content: LocatorContent::HistoryDir,
+                },
+            );
+        }
+    }
 }
 
 /// 收集某工作区目录下的会话子目录名（`index.json` 等普通文件会被跳过）。
@@ -201,7 +314,13 @@ pub(super) fn conversation_index_scan(
 /// **符号链接 / junction 不跟随**，只对这类目录项补一次跟随链接的 `path().is_dir()`
 /// （每个链接一个 stat）。漏掉链接会让「目录证据」凭空消失：索引同时丢了条目时就误判
 /// [`super::SessionLiveness::Gone`]，那是会真删组的错误方向。
-fn collect_session_dirs(workspace_dir: &Path, out: &mut BTreeSet<String>) {
+fn collect_session_dirs(
+    workspace_dir: &Path,
+    project_key: &str,
+    workspace_hash: &str,
+    out: &mut BTreeSet<String>,
+    locations: &mut HashMap<String, (String, String)>,
+) {
     let Ok(entries) = std::fs::read_dir(workspace_dir) else {
         // 权限 / 并发删除：收集不到就当没有目录证据，索引四态仍然照原样判定。
         return;
@@ -222,6 +341,9 @@ fn collect_session_dirs(workspace_dir: &Path, out: &mut BTreeSet<String>) {
         };
         if !name.trim().is_empty() {
             out.insert(name.to_string());
+            locations
+                .entry(name.to_string())
+                .or_insert_with(|| (workspace_hash.to_string(), project_key.to_string()));
         }
     }
 }
