@@ -261,6 +261,7 @@ fn merge_plugin_db_locators(
         return;
     }
     let bodies = vscode_session::plugin_db::body_index(projects);
+    let existing_buckets = vscode_session::plugin_db::history_bucket_names(spec, root, uid);
     for row in rows {
         if row.is_cbc() {
             if vscode_session::plugin_db::body_available(&bodies, &row.id) {
@@ -268,7 +269,7 @@ fn merge_plugin_db_locators(
                     scan.locators.insert(
                         row.id.clone(),
                         ConversationLocator {
-                            workspace_hash: row.workspace_hash(),
+                            workspace_hash: row.workspace_hash(&existing_buckets),
                             project_key: uid.to_string(),
                             title: row.title.clone(),
                             content: LocatorContent::Jsonl(body.clone()),

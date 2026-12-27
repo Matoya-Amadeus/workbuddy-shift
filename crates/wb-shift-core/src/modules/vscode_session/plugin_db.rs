@@ -13,7 +13,7 @@
 //!
 //! 写路径（复制 / 同步）不在这里：阶段②③再分别落地，本模块不打开可写连接。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -23,7 +23,9 @@ use serde_json::{json, Value};
 use crate::modules::codebuddy_ide_session::{is_generated_workspace_name, is_safe_conversation_id};
 use crate::modules::config::home_dir;
 
-use super::paths::{account_client_dir_in, is_safe_uid, stable_workspace_hash};
+use super::paths::{
+    account_client_dir_in, history_scopes_in, is_hex32, is_safe_uid, stable_workspace_hash,
+};
 use super::{SessionStoreSpec, VSCODE_STORE};
 
 /// 列表行里标记「新版会话库」的 `store` 取值（与 IDE 通道同形）。
@@ -109,8 +111,10 @@ pub(crate) fn body_available(bodies: &HashMap<String, PathBuf>, session_id: &str
 pub(crate) struct PluginDbRow {
     pub(crate) id: String,
     pub(crate) title: String,
-    /// 分组键：`workspace_key` 非空取它，否则回落 `workspace`（都为空为空串）。
-    pub(crate) group_key: String,
+    /// 库里的 `workspace_key`（URI 形态，可能带 `uri-v1:` 前缀）。
+    pub(crate) workspace_key: String,
+    /// 库里的 `workspace`（路径形态，正/反斜杠都可能出现）。
+    pub(crate) workspace: String,
     pub(crate) workspace_name: Option<String>,
     pub(crate) updated_at: i64,
     pub(crate) conv_type: String,
@@ -125,9 +129,24 @@ impl PluginDbRow {
             .eq_ignore_ascii_case(PROVIDER_CBC)
     }
 
-    /// 列表分组哈希：与旧目录树 `md5(工作区)` 同形的 32 位小写 hex。
-    pub(crate) fn workspace_hash(&self) -> String {
-        let key = self.group_key.trim();
+    /// 分组键：`workspace_key` 非空取它，否则回落 `workspace`（都为空为空串）。
+    fn group_key(&self) -> &str {
+        let key = self.workspace_key.trim();
+        if key.is_empty() {
+            self.workspace.trim()
+        } else {
+            key
+        }
+    }
+
+    /// 列表分组哈希：优先对齐同一工作区已有的旧目录树桶名（`md5(工作区路径)`），
+    /// 没有可匹配的旧桶时才回落到新版稳定哈希（FNV）；否则同一项目会被
+    /// `buildGroups` 按 `workspaceHash` 拆成两个同名分组。
+    pub(crate) fn workspace_hash(&self, existing_buckets: &BTreeSet<String>) -> String {
+        if let Some(bucket) = self.matching_history_bucket(existing_buckets) {
+            return bucket;
+        }
+        let key = self.group_key();
         if key.is_empty() {
             stable_workspace_hash("unknown")
         } else {
@@ -135,11 +154,67 @@ impl PluginDbRow {
         }
     }
 
+    fn matching_history_bucket(&self, existing_buckets: &BTreeSet<String>) -> Option<String> {
+        if existing_buckets.is_empty() {
+            return None;
+        }
+        for input in self.hash_path_inputs() {
+            let digest = format!("{:x}", md5::compute(input.as_bytes()));
+            if existing_buckets.contains(&digest) {
+                return Some(digest);
+            }
+        }
+        None
+    }
+
+    /// 旧目录树桶名可能对应的路径写法：`workspace_key` 解出的本机路径与 `workspace`
+    /// 原始路径，各扩出大小写 / 斜杠方向 / 双斜杠变体（与 `workspace_names` 的反查口径
+    /// 同源，但多覆盖小写正斜杠组合，实测旧桶会按它哈希）。
+    fn hash_path_inputs(&self) -> Vec<String> {
+        let mut bases: Vec<String> = Vec::new();
+        if let Some(path) = local_path_of_workspace_key(&self.workspace_key) {
+            bases.push(path);
+        }
+        let raw = self.workspace.trim();
+        if !raw.is_empty() {
+            bases.push(raw.to_string());
+        }
+        let mut inputs: Vec<String> = Vec::new();
+        for base in bases {
+            let lowered = base.to_lowercase();
+            let forward = base.replace('\\', "/");
+            let lowered_forward = lowered.replace('\\', "/");
+            let backslash = base.replace('/', "\\");
+            let lowered_backslash = lowered.replace('/', "\\");
+            let double_forward = base.replace('\\', "//");
+            let lowered_double_forward = lowered.replace('\\', "//");
+            for variant in [
+                base,
+                lowered,
+                forward,
+                lowered_forward,
+                backslash,
+                lowered_backslash,
+                double_forward,
+                lowered_double_forward,
+            ] {
+                if !variant.is_empty() && !inputs.contains(&variant) {
+                    inputs.push(variant);
+                }
+            }
+        }
+        inputs
+    }
+
     /// 合并进旧目录树列表载荷的行形状（附加 `store: "db"`）。
-    pub(crate) fn to_list_value(&self, has_history: bool) -> Value {
+    pub(crate) fn to_list_value(
+        &self,
+        has_history: bool,
+        existing_buckets: &BTreeSet<String>,
+    ) -> Value {
         let mut row = json!({
             "id": self.id,
-            "workspaceHash": self.workspace_hash(),
+            "workspaceHash": self.workspace_hash(existing_buckets),
             "title": self.title,
             "updatedAt": self.updated_at,
             "type": self.conv_type,
@@ -151,6 +226,48 @@ impl PluginDbRow {
         }
         row
     }
+}
+
+/// `workspace_key`（`uri-v1:file:///...` / `file:///...`）→ 本机路径（Windows 盘符路径）。
+fn local_path_of_workspace_key(key: &str) -> Option<String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let rest = trimmed
+        .strip_prefix("uri-v1:")
+        .or_else(|| trimmed.strip_prefix("uri:"))
+        .unwrap_or(trimmed);
+    super::workspace_names::uri_to_local_path(rest)
+}
+
+/// 某账号旧目录树里现有工作区桶目录名（`history/<md5(工作区)>` 的 32 位 hex）。
+pub(crate) fn history_bucket_names(
+    spec: SessionStoreSpec,
+    root: &Path,
+    uid: &str,
+) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if spec != VSCODE_STORE || !is_safe_uid(uid) {
+        return out;
+    }
+    for scope in history_scopes_in(spec, root, uid) {
+        let Ok(entries) = std::fs::read_dir(&scope.history_root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            if is_hex32(&name) {
+                out.insert(name);
+            }
+        }
+    }
+    out
 }
 
 fn open_read_only(path: &Path) -> Option<Connection> {
@@ -285,14 +402,14 @@ pub(crate) fn load_rows_in(db: &Path, uid: &str) -> Vec<PluginDbRow> {
         } else {
             title
         };
-        let ws_key = workspace_key.trim();
-        let ws = workspace.trim();
-        let group_key = if !ws_key.is_empty() { ws_key } else { ws };
+        let ws_key = workspace_key.trim().to_string();
+        let ws = workspace.trim().to_string();
         out.push(PluginDbRow {
             id,
             title: title.to_string(),
-            group_key: group_key.to_string(),
-            workspace_name: resolve_workspace_name(&display_name, ws),
+            workspace_name: resolve_workspace_name(&display_name, &ws),
+            workspace_key: ws_key,
+            workspace: ws,
             updated_at: updated.max(0),
             conv_type,
             runtime_provider: provider,

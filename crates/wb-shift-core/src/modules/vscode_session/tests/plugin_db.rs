@@ -300,3 +300,55 @@ fn missing_table_or_corrupt_db_falls_back_to_legacy_list() {
     assert_eq!(sessions.len(), 1);
     assert_eq!(sessions[0]["id"], json!(PDB_LEGACY_ONLY));
 }
+
+#[test]
+fn plugin_db_row_groups_with_legacy_bucket_when_workspace_path_matches() {
+    let fx = PluginFixture::new("bucket-align");
+    // 旧目录树桶名 = md5(小写正斜杠路径)，真实数据上同一工作区的旧桶就是这个写法。
+    let bucket = format!("{:x}", md5::compute(b"e:/demo/projs/alpha"));
+    let ws_dir = history_root(&fx.root, PDB_UID).join(&bucket);
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(
+        ws_dir.join("index.json"),
+        json!({
+            "conversations": [{
+                "id": PDB_LEGACY_ONLY,
+                "type": "craft",
+                "name": "旧会话",
+                "createdAt": "2026-12-01T00:00:00.000Z",
+                "lastMessageAt": "2026-12-01T00:00:00.000Z",
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    create_plugin_db(&fx, PDB_UID);
+    insert_row(
+        &fx,
+        &DbFixtureRow {
+            id: PDB_CBC_UUID,
+            uid: PDB_UID,
+            workspace_key: "uri-v1:file:///E%3A/Demo/Projs/Alpha",
+            workspace: "E:\\Demo\\Projs\\Alpha",
+            display_name: "Alpha",
+            title: "新会话",
+            custom_title: None,
+            updated_at: 9000,
+            provider: "cbc",
+            deleted_at: None,
+            archived_at: None,
+        },
+    );
+
+    let payload = list(&fx, PDB_UID);
+    let sessions = payload["sessions"].as_array().unwrap();
+    let legacy = row_of(sessions, PDB_LEGACY_ONLY);
+    let db_row = row_of(sessions, PDB_CBC_UUID);
+    assert_eq!(legacy["workspaceHash"], json!(bucket), "{payload}");
+    assert_eq!(
+        db_row["workspaceHash"],
+        json!(bucket),
+        "DB 行必须对齐到已有旧桶，不能被拆成第二个同名分组：{payload}"
+    );
+}

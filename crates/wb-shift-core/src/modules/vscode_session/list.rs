@@ -195,6 +195,7 @@ fn merge_plugin_db_sessions(value: &mut Value, root: &Path, uid: &str, projects:
         return;
     }
     let bodies = super::plugin_db::body_index(projects);
+    let existing_buckets = super::plugin_db::history_bucket_names(VSCODE_STORE, root, uid);
     let Some(sessions) = value.get_mut("sessions").and_then(Value::as_array_mut) else {
         return;
     };
@@ -221,7 +222,7 @@ fn merge_plugin_db_sessions(value: &mut Value, root: &Path, uid: &str, projects:
         } else {
             legacy_has_history.get(&row.id).copied().unwrap_or(false)
         };
-        sessions.push(row.to_list_value(has_history));
+        sessions.push(row.to_list_value(has_history, &existing_buckets));
     }
     sessions.sort_by(|left, right| {
         let left_at = left.get("updatedAt").and_then(Value::as_i64).unwrap_or(0);

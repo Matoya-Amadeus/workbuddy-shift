@@ -241,7 +241,7 @@ impl Drop for PdbHomeGuard {
     }
 }
 
-fn pdb_write_group(paths: &SessionPaths, group_id: &str) {
+fn pdb_write_group(paths: &SessionPaths, group_id: &str, src_id: &str, dst_id: &str) {
     session_link::with_link_store_write(paths, |store| {
         let group = LinkGroup {
             id: group_id.to_string(),
@@ -252,7 +252,7 @@ fn pdb_write_group(paths: &SessionPaths, group_id: &str) {
                     member_id: "m-src".to_string(),
                     account_id: None,
                     uid: PDB_SRC_UID.to_string(),
-                    session_id: PDB_CBC_SRC.to_string(),
+                    session_id: src_id.to_string(),
                     variant: Some(WbVariant::Cn),
                     state: MemberState::Active,
                     linked_at: 1,
@@ -262,7 +262,7 @@ fn pdb_write_group(paths: &SessionPaths, group_id: &str) {
                     member_id: "m-dst".to_string(),
                     account_id: None,
                     uid: PDB_DST_UID.to_string(),
-                    session_id: PDB_CBC_DST.to_string(),
+                    session_id: dst_id.to_string(),
                     variant: Some(WbVariant::Cn),
                     state: MemberState::Active,
                     linked_at: 1,
@@ -294,7 +294,7 @@ async fn plugin_db_preview_is_read_only_and_ghost_rows_do_not_keep_groups() {
     pdb_insert_row(&dst_db, PDB_CBC_DST, PDB_DST_UID, "DB目标标题", 5000, "cbc");
 
     let paths = fixture.paths();
-    pdb_write_group(&paths, "grp-plugin-db");
+    pdb_write_group(&paths, "grp-plugin-db", PDB_CBC_SRC, PDB_CBC_DST);
     let target = json!({"id": "acc-dst", "uid": PDB_DST_UID, "nickname": "目标账号"});
     let report = links_preview_at(&fixture.root, &paths, PDB_SRC_UID, &target).unwrap();
     let groups = report["groups"].as_array().unwrap();
@@ -325,5 +325,36 @@ async fn plugin_db_preview_is_read_only_and_ghost_rows_do_not_keep_groups() {
         report["groups"].as_array().unwrap().len(),
         0,
         "cbc 正文缺失的幽灵行不得靠旧目录判断为存活：{report}"
+    );
+}
+
+#[tokio::test]
+async fn plugin_db_migrated_legacy_group_preview_reason_mentions_4x_migration() {
+    let _env_lock = crate::modules::TEST_ENV_LOCK.lock().await;
+    let fixture = Fixture::new("plugin-db-migrated-legacy");
+    let home = fixture.base.join("sbox-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let _guard = PdbHomeGuard::new(home.clone());
+    let projects = home.join(".codebuddy").join("projects");
+    pdb_write_jsonl(&projects, PDB_CBC_HEX, "legacy-migrated-body");
+    pdb_write_jsonl(&projects, PDB_CBC_DST, "dst-body");
+
+    let src_db = pdb_create_db(&fixture, PDB_SRC_UID);
+    let dst_db = pdb_create_db(&fixture, PDB_DST_UID);
+    pdb_insert_row(&src_db, PDB_CBC_HEX, PDB_SRC_UID, "迁移后的旧会话", 5000, "cbc");
+    pdb_insert_row(&dst_db, PDB_CBC_DST, PDB_DST_UID, "目标会话", 5000, "cbc");
+
+    let paths = fixture.paths();
+    pdb_write_group(&paths, "grp-migrated-legacy", PDB_CBC_HEX, PDB_CBC_DST);
+    let target = json!({"id": "acc-dst", "uid": PDB_DST_UID, "nickname": "目标账号"});
+    let report = links_preview_at(&fixture.root, &paths, PDB_SRC_UID, &target).unwrap();
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "{report}");
+    let group = &groups[0];
+    assert_eq!(group["availableModes"], json!([]), "{report}");
+    let reason = group["reason"].as_str().unwrap_or("");
+    assert!(
+        reason.contains("4.x") && reason.contains("JSONL"),
+        "旧 4.x 组一侧迁到 JSONL 的只读文案必须与 5.x 新会话区分：{report}"
     );
 }
