@@ -81,9 +81,9 @@
         assert_eq!(v["auth"]["expiresAt"], 42);
         // refreshExpiresAt 取账号库的值（不再写 0）
         assert_eq!(v["auth"]["refreshExpiresAt"], 1_700_000_000_000_i64);
-        // expiresIn 刻意沿用「写绝对时间」的既有写法（与 CN IDE 已验证实现一致）
-        assert_eq!(v["auth"]["expiresIn"], 42);
-        assert_eq!(v["auth"]["refreshExpiresIn"], 0);
+        // 缺少 auth_raw 时效字段时使用官方默认值（相对时长，不再是绝对时间戳）
+        assert_eq!(v["auth"]["expiresIn"], 2_419_200);
+        assert_eq!(v["auth"]["refreshExpiresIn"], 2_591_999);
     }
 
     /// F4：账号库没有 `refreshExpiresAt` 时保留既有 auth 里的值（而非写 0）。
@@ -429,4 +429,61 @@
         let not_running = switch_message("测试号", false, None);
         assert!(not_running.contains("请打开 VS Code 生效"), "{not_running}");
         assert!(!not_running.contains("重载"), "{not_running}");
+    }
+
+    /// #136 同口径：auth 时效字段使用真实 `auth_raw` 相对时长与 `refreshedAt` 锚点，
+    /// 不再把绝对时间戳写进 `expiresIn` / 把 `refreshExpiresIn` 写死 0。
+    #[test]
+    fn ext_session_json_uses_real_refresh_expiry_and_refreshed_at() {
+        let acc = json!({
+            "uid": "u-timing",
+            "access_token": "tok-t",
+            "refresh_token": "rt-t",
+            "domain": "www.workbuddy.ai",
+            "expiresAt": 1_800_000_000_000_i64,
+            "refreshedAt": 1_700_000_000_000_i64,
+            "refreshExpiresAt": 1_791_000_000_000_i64,
+            "auth_raw": {
+                "tokenType": "Bearer",
+                "domain": "www.codebuddy.ai",
+                "expiresIn": 5184000,
+                "refreshExpiresIn": 2591999,
+                "sessionState": "03ed5a4c",
+                "scope": "acr offline_access",
+            },
+        });
+        let v: Value = serde_json::from_str(&build_ext_session_json(&acc, None)).unwrap();
+        assert_eq!(v["token"], "tok-t");
+        assert_eq!(v["auth"]["domain"], "www.codebuddy.ai");
+        assert_eq!(v["auth"]["tokenType"], "Bearer");
+        assert_eq!(v["auth"]["expiresIn"], 5_184_000);
+        assert_eq!(v["auth"]["refreshExpiresIn"], 2_591_999);
+        assert_eq!(v["auth"]["refreshExpiresAt"], 1_791_000_000_000_i64);
+        assert_eq!(v["auth"]["lastRefreshTime"], 1_700_000_000_000_i64);
+        assert_eq!(v["auth"]["sessionState"], "03ed5a4c");
+        assert_eq!(v["auth"]["scope"], "acr offline_access");
+
+        // 秒级 refreshedAt 归一为毫秒；未来时间钳到当前时间。
+        let now = now_ms();
+        let future = json!({
+            "uid": "u-future",
+            "access_token": "tok-f",
+            "refreshedAt": (now / 1000) + 3600,
+        });
+        let v: Value = serde_json::from_str(&build_ext_session_json(&future, None)).unwrap();
+        let clamped = v["auth"]["lastRefreshTime"].as_i64().unwrap();
+        assert!(clamped <= now, "未来时间必须钳到 now：{clamped} > {now}");
+
+        // 无顶层 refreshExpiresAt 时由 refreshedAt + auth_raw.refreshExpiresIn 推导。
+        let derived = json!({
+            "uid": "u-derived",
+            "access_token": "tok-d",
+            "refreshedAt": 1_700_000_000_i64,
+            "auth_raw": { "refreshExpiresIn": 3600 },
+        });
+        let v: Value = serde_json::from_str(&build_ext_session_json(&derived, None)).unwrap();
+        assert_eq!(
+            v["auth"]["refreshExpiresAt"],
+            1_700_000_000_000_i64 + 3_600_000_i64
+        );
     }
