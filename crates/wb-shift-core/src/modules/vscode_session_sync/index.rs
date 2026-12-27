@@ -264,6 +264,14 @@ fn merge_plugin_db_locators(
     let existing_buckets = vscode_session::plugin_db::history_bucket_names(spec, root, uid);
     for row in rows {
         if row.is_cbc() {
+            // 存量 4.x 关联组保护（评审口径）：`cbc` + 32 位 hex 且旧 `history/` 目录/索引
+            // 仍在的会话，在阶段①按 v0.10.8 行为继续读旧目录（可写 / 可同步）。不能被 DB
+            // 合并改成 JSONL 只读，也不更新旧定位的标题，等阶段③统一切 JSONL 同步。
+            let legacy_location =
+                scan.locators.contains_key(&row.id) || dir_locations.contains_key(&row.id);
+            if vscode_session::is_hex32(&row.id) && legacy_location {
+                continue;
+            }
             if vscode_session::plugin_db::body_available(&bodies, &row.id) {
                 if let Some(body) = bodies.get(&row.id) {
                     scan.locators.insert(

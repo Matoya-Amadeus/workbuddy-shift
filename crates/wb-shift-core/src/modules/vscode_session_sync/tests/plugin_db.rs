@@ -9,6 +9,8 @@ const PDB_DST_UID: &str = "uid-plugin-sync-dst";
 const PDB_CBC_SRC: &str = "11111111-1111-1111-1111-111111111111";
 const PDB_CBC_DST: &str = "22222222-2222-2222-2222-222222222222";
 const PDB_CBC_HEX: &str = "abcdefabcdefabcdefabcdefabcdefab";
+const PDB_CBC_HEX_NO_DIR: &str = "88888888888888888888888888888888";
+const PDB_LEGACY_TARGET: &str = "77777777777777777777777777777777";
 const PDB_CBC_GHOST: &str = "33333333-3333-3333-3333-333333333333";
 const PDB_IDE4_WITH_DIR: &str = "44444444444444444444444444444444";
 const PDB_IDE4_GHOST: &str = "55555555555555555555555555555555";
@@ -19,26 +21,36 @@ fn pdb_projects_dir(fixture: &Fixture) -> PathBuf {
     fixture.base.join("home").join(".codebuddy").join("projects")
 }
 
-fn pdb_write_jsonl(projects: &Path, id: &str, marker: &str) {
+fn pdb_write_jsonl_lines(projects: &Path, id: &str, count: usize, marker: &str) {
     let dir = projects.join("proj-a");
     std::fs::create_dir_all(&dir).unwrap();
-    let lines = [
-        json!({
-            "id": "m-1", "type": "message", "role": "user",
-            "content": [{"type": "input_text", "text": marker}],
-            "sessionId": id, "timestamp": 1_700_000_000_000_i64,
-        }),
-        json!({
-            "id": "m-2", "type": "message", "role": "assistant",
-            "content": [{"type": "output_text", "text": format!("re:{marker}")}],
-            "sessionId": id, "timestamp": 1_700_000_001_000_i64,
-        }),
-    ];
-    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    let text: String = (0..count)
+        .map(|index| {
+            let line = json!({
+                "id": format!("m-{index}"),
+                "type": "message",
+                "role": if index % 2 == 0 { "user" } else { "assistant" },
+                "content": [{"type": "text", "text": format!("{marker}-{index}")}],
+                "sessionId": id,
+                "timestamp": 1_700_000_000_000_i64 + index as i64,
+            });
+            format!("{line}\n")
+        })
+        .collect();
     std::fs::write(dir.join(format!("{id}.jsonl")), text).unwrap();
 }
 
-fn pdb_seed_legacy(fixture: &Fixture, uid: &str, id: &str, title: &str, marker: &str) {
+fn pdb_write_jsonl(projects: &Path, id: &str, marker: &str) {
+    pdb_write_jsonl_lines(projects, id, 2, marker);
+}
+
+fn pdb_seed_legacy_messages(
+    fixture: &Fixture,
+    uid: &str,
+    id: &str,
+    title: &str,
+    markers: &[&str],
+) {
     let ws_dir = vscode_session::history_root(&fixture.root, uid).join(PDB_WS);
     let index_path = ws_dir.join("index.json");
     let mut index = vscode_session::read_json(&index_path)
@@ -50,22 +62,36 @@ fn pdb_seed_legacy(fixture: &Fixture, uid: &str, id: &str, title: &str, marker: 
     }));
     write(&index_path, &index.to_string());
     let conv_dir = ws_dir.join(id);
+    let message_ids: Vec<Value> = (1..=markers.len())
+        .map(|n| json!({"id": format!("m{n}")}))
+        .collect();
     write(
         &conv_dir.join("index.json"),
-        &json!({"messages": [{"id": "m1"}], "requests": []}).to_string(),
+        &json!({"messages": message_ids, "requests": []}).to_string(),
     );
-    write(
-        &conv_dir.join("messages").join("m1.json"),
-        &json!({
-            "role": "user",
-            "message": json!({"role": "user", "content": marker}).to_string(),
-            "id": "m1",
-            "extra": json!({"requestId": "r1", "responseId": "m1", "modelId": "deepseek-v4"})
+    for (idx, marker) in markers.iter().enumerate() {
+        let n = idx + 1;
+        write(
+            &conv_dir.join("messages").join(format!("m{n}.json")),
+            &json!({
+                "role": "user",
+                "message": json!({"role": "user", "content": marker}).to_string(),
+                "id": format!("m{n}"),
+                "extra": json!({
+                    "requestId": format!("r{n}"),
+                    "responseId": format!("m{n}"),
+                    "modelId": "deepseek-v4"
+                })
                 .to_string(),
-            "createdAt": "2026-12-01T00:00:00.000Z",
-        })
-        .to_string(),
-    );
+                "createdAt": "2026-12-01T00:00:00.000Z",
+            })
+            .to_string(),
+        );
+    }
+}
+
+fn pdb_seed_legacy(fixture: &Fixture, uid: &str, id: &str, title: &str, marker: &str) {
+    pdb_seed_legacy_messages(fixture, uid, id, title, &[marker]);
 }
 
 fn pdb_create_db(fixture: &Fixture, uid: &str) -> PathBuf {
@@ -126,10 +152,14 @@ fn plugin_db_content_dispatch_and_locator_scan() {
     pdb_write_jsonl(&projects, PDB_CBC_SRC, "jsonl-new");
     pdb_insert_row(&db, PDB_CBC_SRC, PDB_SRC_UID, "新会话", 5000, "cbc");
 
-    // cbc 32-hex：同 id 的旧 history 目录也在，但正文必须走 JSONL（忽略旧目录）。
+    // cbc 32-hex 且旧 history 目录仍在：阶段①按存量 4.x 关联组保护，继续读旧目录（可写）。
     pdb_seed_legacy(&fixture, PDB_SRC_UID, PDB_CBC_HEX, "旧标题", "legacy-old");
     pdb_write_jsonl(&projects, PDB_CBC_HEX, "jsonl-overrides");
     pdb_insert_row(&db, PDB_CBC_HEX, PDB_SRC_UID, "DB标题", 6000, "cbc");
+
+    // cbc 32-hex 但没有旧 history 目录/索引：属于 5.x 新会话，正文走 JSONL（只读）。
+    pdb_write_jsonl(&projects, PDB_CBC_HEX_NO_DIR, "jsonl-hex-no-dir");
+    pdb_insert_row(&db, PDB_CBC_HEX_NO_DIR, PDB_SRC_UID, "无旧目录的 32hex", 6500, "cbc");
 
     // cbc 无 JSONL 的幽灵行：即使同 id 旧目录还在，也不得回落旧目录。
     pdb_seed_legacy(&fixture, PDB_SRC_UID, PDB_CBC_GHOST, "旧幽灵", "legacy-ghost");
@@ -160,9 +190,27 @@ fn plugin_db_content_dispatch_and_locator_scan() {
         PDB_CBC_HEX,
         Some(&projects),
     ))
-    .expect("cbc 32-hex 正文应可读");
-    assert!(hex_text.contains("jsonl-overrides"), "{hex_text}");
-    assert!(!hex_text.contains("legacy-old"), "不得读旧目录：{hex_text}");
+    .expect("旧 4.x 保护组正文应可读");
+    // 存量 4.x 组按 v0.10.8 行为读旧目录索引，不读已转 JSONL 的新内容。
+    assert!(hex_text.contains("\"messages\""), "{hex_text}");
+    assert!(
+        !hex_text.contains("jsonl-overrides"),
+        "旧 4.x 保护组不得读 JSONL：{hex_text}"
+    );
+
+    let hex_no_dir_text =
+        pdb_content_text(super::register::session_location_and_content_with_projects(
+            VSCODE_STORE,
+            &fixture.root,
+            PDB_SRC_UID,
+            PDB_CBC_HEX_NO_DIR,
+            Some(&projects),
+        ))
+        .expect("无旧目录的 cbc 32-hex 正文应可读");
+    assert!(
+        hex_no_dir_text.contains("jsonl-hex-no-dir"),
+        "{hex_no_dir_text}"
+    );
 
     assert!(
         super::register::session_location_and_content_with_projects(
@@ -207,12 +255,18 @@ fn plugin_db_content_dispatch_and_locator_scan() {
     );
     assert!(scan.locators.contains_key(PDB_CBC_SRC));
     assert!(scan.locators.contains_key(PDB_CBC_HEX));
+    assert!(scan.locators.contains_key(PDB_CBC_HEX_NO_DIR));
     assert!(scan.locators.contains_key(PDB_IDE4_WITH_DIR));
     assert!(!scan.locators.contains_key(PDB_CBC_GHOST));
     assert!(!scan.locators.contains_key(PDB_IDE4_GHOST));
     assert!(scan.db_ghosts.contains(PDB_CBC_GHOST));
     assert_eq!(scan.locators[PDB_IDE4_WITH_DIR].title, "DB改名");
     assert_eq!(scan.locators[PDB_CBC_SRC].title, "新会话");
+    assert_eq!(
+        scan.locators[PDB_CBC_HEX].title, "旧标题",
+        "旧 4.x 保护组定位保持旧目录标题（v0.10.8 行为）"
+    );
+    assert_eq!(scan.locators[PDB_CBC_HEX_NO_DIR].title, "无旧目录的 32hex");
     assert!(!scan.holds(PDB_CBC_GHOST));
     assert!(scan.holds(PDB_CBC_SRC));
 }
@@ -356,5 +410,62 @@ async fn plugin_db_migrated_legacy_group_preview_reason_mentions_4x_migration() 
     assert!(
         reason.contains("4.x") && reason.contains("JSONL"),
         "旧 4.x 组一侧迁到 JSONL 的只读文案必须与 5.x 新会话区分：{report}"
+    );
+}
+
+#[tokio::test]
+async fn plugin_db_legacy_group_with_cbc_hex_member_stays_writable_on_old_dir() {
+    let _env_lock = crate::modules::TEST_ENV_LOCK.lock().await;
+    let fixture = Fixture::new("plugin-db-old-group-writable");
+    let home = fixture.base.join("sbox-home");
+    std::fs::create_dir_all(&home).unwrap();
+    let _guard = PdbHomeGuard::new(home.clone());
+    let projects = home.join(".codebuddy").join("projects");
+    // 源侧 JSONL 有 4 条记录（较新）：如果误走 JSONL，recordCount 会是 4。
+    pdb_write_jsonl_lines(&projects, PDB_CBC_HEX, 4, "jsonl-newer");
+
+    // 源账号 DB 有 cbc 32-hex 行；旧 history 目录/索引仍在。
+    let src_db = pdb_create_db(&fixture, PDB_SRC_UID);
+    pdb_insert_row(&src_db, PDB_CBC_HEX, PDB_SRC_UID, "DB新标题", 5000, "cbc");
+    pdb_seed_legacy_messages(
+        &fixture,
+        PDB_SRC_UID,
+        PDB_CBC_HEX,
+        "旧目录源",
+        &["s1", "s2"],
+    );
+    // 目标侧是老 4.x 旧目录成员（2 条源 vs 1 条目标 → 可快进）。
+    pdb_seed_legacy_messages(
+        &fixture,
+        PDB_DST_UID,
+        PDB_LEGACY_TARGET,
+        "旧目录目标",
+        &["s1"],
+    );
+
+    let paths = fixture.paths();
+    pdb_write_group(&paths, "grp-old-writable", PDB_CBC_HEX, PDB_LEGACY_TARGET);
+    let target = json!({"id": "acc-dst", "uid": PDB_DST_UID, "nickname": "目标账号"});
+    let report = links_preview_at(&fixture.root, &paths, PDB_SRC_UID, &target).unwrap();
+    let groups = report["groups"].as_array().unwrap();
+    assert_eq!(groups.len(), 1, "旧 4.x 组必须仍然列出：{report}");
+    let group = &groups[0];
+    assert_eq!(
+        group["title"],
+        json!("旧目录源"),
+        "旧 4.x 组标题/内容按旧目录口径：{report}"
+    );
+    assert_eq!(group["verdict"], json!("fastForward"), "{report}");
+    let modes = group["availableModes"].as_array().unwrap();
+    assert!(
+        modes.iter().any(|mode| mode == "fastForward"),
+        "旧 4.x 组必须保持可写 / 可同步：{report}"
+    );
+    assert_eq!(group["defaultChecked"], json!(true), "{report}");
+    assert_eq!(group["recordCount"]["source"], json!(2), "{report}");
+    assert_eq!(group["recordCount"]["target"], json!(1), "{report}");
+    assert!(
+        !group["reason"].as_str().unwrap_or("").contains("5.x"),
+        "旧 4.x 组不得落入 5.x 只读文案：{report}"
     );
 }
