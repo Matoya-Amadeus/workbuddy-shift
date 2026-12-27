@@ -22,7 +22,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 
 use crate::modules::config::home_dir;
-use crate::modules::vscode_session::is_safe_uid;
+use crate::modules::vscode_session::{is_safe_uid, stable_workspace_hash};
 
 use super::backup;
 
@@ -54,7 +54,7 @@ pub(super) fn available() -> bool {
 }
 
 /// 会话 id 的合法形状：会话库用 UUID，这里只放行字母数字与 `-`，避免把脏数据拼进 SQL 参数之外的地方。
-pub(super) fn is_safe_conversation_id(id: &str) -> bool {
+pub(crate) fn is_safe_conversation_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
 }
 
@@ -111,24 +111,6 @@ fn is_windows_drive_path(path: &str) -> bool {
     matches!(
         (chars.next(), chars.next(), chars.next()),
         (Some(drive), Some(':'), Some('/')) if drive.is_ascii_alphabetic()
-    )
-}
-
-/// 稳定哈希：同一工作区每次列出的分组键必须一致（FNV-1a 两个种子拼成 32 位 hex，
-/// 与旧库的 md5 分组键保持同形，前端不区分来源）。
-pub(super) fn stable_workspace_hash(input: &str) -> String {
-    fn fnv1a(bytes: &[u8], seed: u64) -> u64 {
-        let mut hash = seed;
-        for byte in bytes {
-            hash ^= u64::from(*byte);
-            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        hash
-    }
-    format!(
-        "{:016x}{:016x}",
-        fnv1a(input.as_bytes(), 0xcbf2_9ce4_8422_2325),
-        fnv1a(input.as_bytes(), 0x9e37_79b9_7f4a_7c15)
     )
 }
 

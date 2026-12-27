@@ -242,12 +242,7 @@ fn masked_content_of(
     conversation_id: &str,
     mask: &session_link::GroupMask,
 ) -> ContentState {
-    match context.dir_of(uid, conversation_id) {
-        Some(dir) => {
-            vscode_session_link::read_session_content_masking(&dir, conversation_id, mask.ids())
-        }
-        None => ContentState::Missing,
-    }
+    context.content_of_masked(uid, conversation_id, mask.ids())
 }
 
 /// 单个关联组的预览项（形状对齐 WorkBuddy 侧 `preview_group_item`）。
@@ -307,26 +302,46 @@ pub(super) fn preview_group_item(context: &SyncContext<'_>, group: &LinkGroup) -
         &mask,
     );
     let decision = session_link::decide_sync(&source_content, &target_content, &baseline);
-    let reason = decision.reason.clone();
-    let modes: Vec<&str> = decision
-        .verdict
-        .available_modes()
-        .iter()
-        .map(|mode| mode.as_str())
-        .collect();
-    // Ahead stays unavailable in ordinary sync; group unification needs a verified
-    // token for its separate explicit overwrite mode.
-    let actionable = !modes.is_empty() || decision.verdict == SyncVerdict::Ahead;
+    // 阶段①只读：插件 5.x 会话库（共用 JSONL）只支持列表与预览，不开放任何写入模式；
+    // 复制 / 关联 / 增量同步随后续小 PR 落地后再按真实判定给出可勾选模式。
+    let readonly_db = context.is_plugin_db_session(context.source_uid, &source_member.session_id)
+        || context.is_plugin_db_session(context.target_uid, &target_member.session_id);
+    let (verdict, reason, modes, actionable, default_checked) = if readonly_db {
+        (
+            SyncVerdict::Unknown,
+            "VS Code 插件 5.x 会话库当前仅支持列表与预览，复制与同步将在后续版本支持".to_string(),
+            Vec::new(),
+            false,
+            false,
+        )
+    } else {
+        let modes: Vec<&str> = decision
+            .verdict
+            .available_modes()
+            .iter()
+            .map(|mode| mode.as_str())
+            .collect();
+        // Ahead stays unavailable in ordinary sync; group unification needs a verified
+        // token for its separate explicit overwrite mode.
+        let actionable = !modes.is_empty() || decision.verdict == SyncVerdict::Ahead;
+        (
+            decision.verdict,
+            decision.reason.clone(),
+            modes,
+            actionable,
+            decision.default_checked,
+        )
+    };
 
     let mut item = json!({
         "groupId": group.id,
         "title": title,
         "cwd": "",
-        "verdict": decision.verdict.as_str(),
+        "verdict": verdict.as_str(),
         "extraA": decision.extra_a,
         "extraB": decision.extra_b,
         "common": decision.common,
-        "defaultChecked": decision.default_checked,
+        "defaultChecked": default_checked,
         "availableModes": modes,
         "reason": reason.clone(),
         "recordCount": {

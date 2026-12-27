@@ -226,6 +226,11 @@ pub(super) fn plan_sync_item(
     ) else {
         return skip("对应的会话已失效，检查结果已失效".to_string());
     };
+    if context.is_plugin_db_session(context.source_uid, &source_member.session_id)
+        || context.is_plugin_db_session(context.target_uid, &target_member.session_id)
+    {
+        return skip("VS Code 插件 5.x 会话库的增量同步将在后续版本支持，本次未写入".to_string());
+    }
     let (Some(source_dir), Some(target_dir)) = (
         context.dir_of(context.source_uid, &source_member.session_id),
         context.dir_of(context.target_uid, &target_member.session_id),

@@ -53,9 +53,10 @@ pub(crate) use content::real_read_count;
 pub(crate) use content::{
     full_digest_of, is_ordered_prefix, line_digest_of, normalize_jsonl,
     normalize_jsonl_masking_with_latest, normalize_jsonl_with_latest, normalize_last_incomplete,
-    read_content_digests, read_content_snapshot, read_content_snapshot_masking_diag, to_hex,
-    total_digest_of, ContentDiagnostic, ContentSnapshot, ContentState, DroppedLine, ListFacts,
-    NormalizedContent, ReadPolicy, RepairSummary, NORMALIZATION_VERSION, SESSION_ID_MARKER,
+    read_content_digests, read_content_snapshot, read_content_snapshot_masking,
+    read_content_snapshot_masking_diag, to_hex, total_digest_of, ContentDiagnostic,
+    ContentSnapshot, ContentState, DroppedLine, ListFacts, NormalizedContent, ReadPolicy,
+    RepairSummary, NORMALIZATION_VERSION, SESSION_ID_MARKER,
 };
 // Q1：大文件流式归一与「只要摘要」的读取入口（同步计划 / spool 逐行改写共用）。
 pub(crate) use content::stream_verify_enabled;

@@ -153,9 +153,11 @@ pub struct CopyItem {
     /// VS Code 系忽略该字段：那一级恒为账号 uid。
     #[serde(default)]
     pub project_key: Option<String>,
-    /// 会话所在存储：`None`（旧目录树，默认）或 `"db"`（新版 CodeBuddy IDE 的 CLI 会话库）。
+    /// 会话所在存储：`None`（旧目录树，默认）或 `"db"`（新版 CodeBuddy IDE 的 CLI 会话库，
+    /// 或 VS Code 插件 5.x 的按账号会话库 `Data/<uid>/VSCode/codebuddy.db`）。
     ///
-    /// 只有 CodeBuddy IDE 会写该字段；VS Code / JetBrains 忽略它，旧客户端不传时行为不变。
+    /// 目前只有 CodeBuddy IDE 的复制/迁移路径会按它分流；VS Code 插件 5.x 的复制/同步
+    /// 写路径随后续阶段落地（当前阶段只读，见 `plugin_db` 模块文档）。旧客户端不传时行为不变。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub store: Option<String>,
 }
@@ -198,6 +200,7 @@ mod copy;
 mod index_merge;
 mod list;
 mod paths;
+pub(crate) mod plugin_db;
 mod remap;
 mod workspace_names;
 
@@ -213,7 +216,7 @@ pub use paths::{
 #[allow(unused_imports)]
 pub(crate) use paths::{
     copy_dir_recursive, decode_project_key, is_hex32, is_safe_segment, is_safe_uid, read_json,
-    remove_dir_all_if_exists,
+    remove_dir_all_if_exists, stable_workspace_hash,
 };
 #[allow(unused_imports)]
 pub(crate) use remap::{
@@ -237,4 +240,5 @@ mod tests {
     include!("tests/copy.rs");
     include!("tests/remap.rs");
     include!("tests/workspace_names.rs");
+    include!("tests/plugin_db.rs");
 }

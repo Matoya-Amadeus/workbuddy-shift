@@ -311,3 +311,23 @@ pub(crate) fn remove_dir_all_if_exists(path: &Path) {
         let _ = std::fs::remove_dir_all(path);
     }
 }
+
+/// 新版会话库（IDE / VS Code 插件 5.x）工作区键的稳定分组哈希。
+///
+/// 与旧目录树 `md5(工作区)` 同为 32 位小写 hex，前端不区分来源；FNV-1a 两个种子拼接，
+/// 输入相同则每次列出的分组键一致（`workspace_key` 优先，空则回落 `workspace`）。
+pub(crate) fn stable_workspace_hash(input: &str) -> String {
+    fn fnv1a(bytes: &[u8], seed: u64) -> u64 {
+        let mut hash = seed;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+    format!(
+        "{:016x}{:016x}",
+        fnv1a(input.as_bytes(), 0xcbf2_9ce4_8422_2325),
+        fnv1a(input.as_bytes(), 0x9e37_79b9_7f4a_7c15)
+    )
+}
