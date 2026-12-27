@@ -30,6 +30,10 @@ pub fn router(state: SharedState) -> Router {
             post(api_prepare_codebuddy_ide_login),
         )
         .route(
+            "/api/clients/prepare-vscode-ext-login",
+            post(api_prepare_vscode_ext_login),
+        )
+        .route(
             "/api/codebuddy-cn-ide/status",
             get(api_codebuddy_cn_ide_status),
         )

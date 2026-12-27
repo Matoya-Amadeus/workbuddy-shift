@@ -15,9 +15,13 @@ use crate::modules::vscode_cn_inject::CodeBuddyIdeFlavor;
 
 /// 扩展宿主登录态文件名前缀（国内版带 `-cn`，国际版无后缀；可能再有 `@domain` 尾缀）。
 const IDE_AUTH_FILE_PREFIX: &str = "tencent-cloud.genie-ide";
+/// VS Code CodeBuddy 插件（5.x）扩展宿主登录态文件名前缀（实测
+/// `Public/auth/Tencent-Cloud.coding-copilot@vscode.info`；只删 `state.vscdb` secret 行时
+/// 插件启动后会从该文件把会话写回，和 IDE 的 `genie-ide*.info` 是同一机制）。
+const VSCODE_EXT_AUTH_FILE_PREFIX: &str = "tencent-cloud.coding-copilot";
 
-/// 当前 IDE 档位在旧登录态目录下的扩展宿主登录态文件（按路径排序；目录/文件缺失返回空）。
-pub(super) fn legacy_ide_auth_files(flavor: CodeBuddyIdeFlavor) -> Vec<PathBuf> {
+/// 旧登录态目录（`CodeBuddyExtension/Data/Public/auth`）下匹配文件名前缀的 `.info` 文件。
+fn auth_files_with_prefix(prefix_lower: &str) -> Vec<PathBuf> {
     let dir = WbVariant::legacy_public_auth_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
@@ -25,10 +29,28 @@ pub(super) fn legacy_ide_auth_files(flavor: CodeBuddyIdeFlavor) -> Vec<PathBuf> 
     let mut files: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|entry| entry.path())
-        .filter(|path| path.is_file() && legacy_ide_auth_file_matches(flavor, path))
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .map(|name| {
+                        let lower = name.to_ascii_lowercase();
+                        lower.starts_with(prefix_lower) && lower.ends_with(".info")
+                    })
+                    .unwrap_or(false)
+        })
         .collect();
     files.sort();
     files
+}
+
+/// 当前 IDE 档位在旧登录态目录下的扩展宿主登录态文件（按路径排序；目录/文件缺失返回空）。
+pub(super) fn legacy_ide_auth_files(flavor: CodeBuddyIdeFlavor) -> Vec<PathBuf> {
+    auth_files_with_prefix(IDE_AUTH_FILE_PREFIX)
+        .into_iter()
+        .filter(|path| legacy_ide_auth_file_matches(flavor, path))
+        .collect()
 }
 
 fn legacy_ide_auth_file_matches(flavor: CodeBuddyIdeFlavor, path: &Path) -> bool {
@@ -57,17 +79,35 @@ pub(super) fn archive_legacy_ide_auth_files(
     stamp: &str,
 ) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let files = legacy_ide_auth_files(flavor);
+    archive_auth_files(files, backup_dir, stamp, "IDE 本地登录态文件")
+}
+
+/// 把 VS Code 插件 5.x 的扩展宿主登录态文件（`coding-copilot*.info`）移开备份。
+pub(super) fn archive_vscode_ext_auth_files(
+    backup_dir: &Path,
+    stamp: &str,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let files = auth_files_with_prefix(VSCODE_EXT_AUTH_FILE_PREFIX);
+    archive_auth_files(files, backup_dir, stamp, "VS Code 插件本地登录态文件")
+}
+
+fn archive_auth_files(
+    files: Vec<PathBuf>,
+    backup_dir: &Path,
+    stamp: &str,
+    label: &str,
+) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
     std::fs::create_dir_all(backup_dir)
-        .map_err(|error| format!("创建 IDE 登录态备份目录失败：{error}"))?;
+        .map_err(|error| format!("创建登录态备份目录失败：{error}"))?;
     let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (index, path) in files.into_iter().enumerate() {
         let name = path
             .file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("ide-auth.info");
+            .unwrap_or("auth.info");
         let dest = backup_dir.join(format!("{stamp}-legacy-{index}-{name}"));
         if let Err(error) = std::fs::rename(&path, &dest) {
             let rollback = super::client_login::restore_archived(&moved);
@@ -79,7 +119,7 @@ pub(super) fn archive_legacy_ide_auth_files(
                 ),
             };
             return Err(format!(
-                "移开 IDE 本地登录态文件失败（{}）：{error}{note}",
+                "移开 {label} 失败（{}）：{error}{note}",
                 path.display()
             ));
         }
@@ -194,6 +234,51 @@ mod tests {
             archive_legacy_ide_auth_files(CodeBuddyIdeFlavor::Intl, &backup_dir, "stamp-intl")
                 .expect("移开国际版 IDE 登录态文件");
         assert_eq!(moved.len(), 1);
+        super::super::client_login::discard_archived(&moved).expect("清理备份");
+        assert!(!moved[0].1.exists(), "成功后备份副本应被清理");
+
+        match previous_home {
+            Some(value) => std::env::set_var(HOME_ENV_VAR, value),
+            None => std::env::remove_var(HOME_ENV_VAR),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    /// VS Code 插件 5.x 的扩展宿主登录态文件（`coding-copilot*.info`）按自己的前缀匹配：
+    /// 不会误移 IDE 的 `genie-ide*.info` 或桌面端 `workbuddy-desktop*.info`，且可回滚/清理。
+    #[tokio::test]
+    async fn vscode_ext_auth_files_archive_restore_and_discard() {
+        let _env = crate::modules::TEST_ENV_LOCK.lock().await;
+        let root = std::env::temp_dir().join(format!(
+            "wb-vscode-ext-legacy-auth-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let previous_home = std::env::var_os(HOME_ENV_VAR);
+        std::env::set_var(HOME_ENV_VAR, &root);
+        write_public_auth_file("Tencent-Cloud.coding-copilot@vscode.info");
+        write_public_auth_file("Tencent-Cloud.genie-ide-cn@codebuddycn.info");
+        write_public_auth_file("workbuddy-desktop.info");
+        let auth_dir = WbVariant::legacy_public_auth_dir();
+        let backup_dir = root.join(".workbuddy-shift").join("backups");
+
+        let moved =
+            archive_vscode_ext_auth_files(&backup_dir, "stamp-ext").expect("移开插件登录态");
+        assert_eq!(moved.len(), 1, "只移插件扩展宿主登录态文件");
+        assert!(
+            !auth_dir
+                .join("Tencent-Cloud.coding-copilot@vscode.info")
+                .exists(),
+            "原文件必须已移走，否则插件启动后会从它恢复登录态"
+        );
+        assert!(auth_dir
+            .join("Tencent-Cloud.genie-ide-cn@codebuddycn.info")
+            .exists());
+        assert!(auth_dir.join("workbuddy-desktop.info").exists());
+
+        super::super::client_login::restore_archived(&moved).expect("回滚成功");
+        assert!(auth_dir
+            .join("Tencent-Cloud.coding-copilot@vscode.info")
+            .exists());
+        let moved = archive_vscode_ext_auth_files(&backup_dir, "stamp-ext-2").expect("再移开");
         super::super::client_login::discard_archived(&moved).expect("清理备份");
         assert!(!moved[0].1.exists(), "成功后备份副本应被清理");
 

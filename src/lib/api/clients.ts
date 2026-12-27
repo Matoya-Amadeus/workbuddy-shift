@@ -57,6 +57,15 @@ export function prepareCodebuddyIdeLogin(accountId: string): Promise<PrepareClie
   return call("prepare_codebuddy_ide_login", { accountId });
 }
 
+/**
+ * 为指定账号在 VS Code CodeBuddy 插件中原生登录准备登录页：关闭 VS Code、备份后只删除
+ * 插件 auth secret 行（本地登出、不吊销服务端会话）并重新打开，使插件进入登录页。
+ */
+export function prepareVscodeExtLogin(accountId: string): Promise<PrepareClientLoginResult> {
+  if (demoModeEnabled) return Promise.reject(new Error(DEMO_UNAVAILABLE_MESSAGE));
+  return call("prepare_vscode_ext_login", { accountId });
+}
+
 export function installCodebuddyCliHelper(): Promise<CodeBuddyCliInstallResult> {
   return call("install_codebuddy_cli_helper");
 }

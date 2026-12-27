@@ -85,7 +85,7 @@ impl StateDbBackup {
             });
         };
         std::fs::create_dir_all(backup_dir)
-            .map_err(|error| format!("创建 IDE 登录态备份目录失败：{error}"))?;
+            .map_err(|error| format!("创建登录态备份目录失败：{error}"))?;
         let db_name = db
             .file_name()
             .and_then(|name| name.to_str())
@@ -103,10 +103,7 @@ impl StateDbBackup {
                     for (_, written) in &pairs {
                         let _ = std::fs::remove_file(written);
                     }
-                    return Err(format!(
-                        "备份 IDE 登录态文件失败（{}）：{error}",
-                        path.display()
-                    ));
+                    return Err(format!("备份登录态文件失败（{}）：{error}", path.display()));
                 }
                 pairs.push((path, backup));
             } else {
@@ -120,7 +117,7 @@ impl StateDbBackup {
         })
     }
 
-    fn location(&self) -> String {
+    pub(super) fn location(&self) -> String {
         let files: Vec<String> = self
             .pairs
             .iter()

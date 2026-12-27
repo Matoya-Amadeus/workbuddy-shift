@@ -27,7 +27,7 @@ export interface OpenClientResult {
 export interface PrepareClientLoginResult {
   ok: boolean;
   alreadyLoggedIn: boolean;
-  kind: "workbuddy" | "codebuddy-ide";
+  kind: "workbuddy" | "codebuddy-ide" | "vscode-ext";
   /** 目标账号所属档位（`cn` / `ai`）。 */
   variant: string;
   /** 被退出登录的原账号展示名（无受管账号时为空串）。 */

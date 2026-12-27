@@ -105,6 +105,30 @@ pub(crate) async fn api_prepare_codebuddy_ide_login(
     }
 }
 
+/// POST /api/clients/prepare-vscode-ext-login —— 退出 VS Code 插件当前账号并打开登录页。
+pub(crate) async fn api_prepare_vscode_ext_login(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<PrepareVscodeExtLoginRequest>,
+) -> Response {
+    if body.account_id.trim().is_empty() {
+        return json_err("缺少 accountId".to_string(), StatusCode::BAD_REQUEST);
+    }
+    if !state.switch.try_begin() {
+        return json_err("已有切换任务进行中".to_string(), StatusCode::CONFLICT);
+    }
+    let task_state = Arc::clone(&state.switch);
+    let result = tokio::task::spawn_blocking(move || {
+        let _run_guard = task_state.run_guard();
+        switch::prepare_vscode_ext_login(&body.account_id)
+    })
+    .await;
+    match result {
+        Ok(Ok(value)) => json_ok(value),
+        Ok(Err(error)) => json_err(error, StatusCode::BAD_REQUEST),
+        Err(error) => json_err(error.to_string(), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
 pub(crate) async fn api_codebuddy_cn_ide_switch(Json(body): Json<Value>) -> Response {
     let account_id = body
         .get("accountId")

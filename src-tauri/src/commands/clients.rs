@@ -77,6 +77,17 @@ pub async fn prepare_codebuddy_ide_login(account_id: String) -> Result<Value, St
     .map_err(|error| format!("准备 CodeBuddy IDE 登录页失败: {error}"))?
 }
 
+/// POST /api/clients/prepare-vscode-ext-login —— 为指定账号在 VS Code CodeBuddy 插件中
+/// 原生登录准备登录页（关闭 VS Code → 备份后只删插件 auth secret 行 → 重新打开）。
+#[tauri::command(rename_all = "camelCase")]
+pub async fn prepare_vscode_ext_login(account_id: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        wb_shift_core::modules::switch::prepare_vscode_ext_login(&account_id)
+    })
+    .await
+    .map_err(|error| format!("准备 VS Code 插件登录页失败: {error}"))?
+}
+
 /// POST /api/codebuddy-cli/install-helper —— 显式安装/升级 CLI helper。
 #[tauri::command]
 pub async fn install_codebuddy_cli_helper(app: tauri::AppHandle) -> Result<Value, String> {
