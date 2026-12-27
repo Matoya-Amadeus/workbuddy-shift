@@ -257,6 +257,12 @@ fn merge_plugin_db_locators(
         return;
     };
     let rows = vscode_session::plugin_db::load_rows_in(&db, uid);
+    // 行级正向 Gone（已删 / 已归档 / 归属别的账号）：与 #149/#153 保守口径一致，
+    // 压掉旧目录树定位与目录证据；active 行本身不在集合中。
+    for gone_id in vscode_session::plugin_db::gone_session_ids_in(&db, uid) {
+        scan.locators.remove(&gone_id);
+        scan.db_ghosts.insert(gone_id);
+    }
     if rows.is_empty() {
         return;
     }
