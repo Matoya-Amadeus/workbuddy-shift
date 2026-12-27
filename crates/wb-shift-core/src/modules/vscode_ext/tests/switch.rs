@@ -463,16 +463,20 @@
         assert_eq!(v["auth"]["sessionState"], "03ed5a4c");
         assert_eq!(v["auth"]["scope"], "acr offline_access");
 
-        // 秒级 refreshedAt 归一为毫秒；未来时间钳到当前时间。
-        let now = now_ms();
+        // 秒级 refreshedAt 归一为毫秒；未来时间钳到构建时刻的当前时间。
+        let before = now_ms();
         let future = json!({
             "uid": "u-future",
             "access_token": "tok-f",
-            "refreshedAt": (now / 1000) + 3600,
+            "refreshedAt": (before / 1000) + 3600,
         });
         let v: Value = serde_json::from_str(&build_ext_session_json(&future, None)).unwrap();
+        let after = now_ms();
         let clamped = v["auth"]["lastRefreshTime"].as_i64().unwrap();
-        assert!(clamped <= now, "未来时间必须钳到 now：{clamped} > {now}");
+        assert!(
+            clamped >= before && clamped <= after,
+            "未来时间必须钳到构建时刻的 now（{before}..={after}）：{clamped}"
+        );
 
         // 无顶层 refreshExpiresAt 时由 refreshedAt + auth_raw.refreshExpiresIn 推导。
         let derived = json!({

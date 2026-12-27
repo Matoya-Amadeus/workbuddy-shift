@@ -438,3 +438,41 @@
         assert_eq!(auth["lastRefreshTime"], json!(refreshed));
         assert_eq!(auth["sessionState"], json!("sess-1"));
     }
+
+    /// `refreshExpiresAt` 在历史导入 / 旧记录里可能是秒级：桌面端写出必须归一为毫秒
+    /// （账号顶层与 auth_raw 内层都归一），否则官方客户端会把 refresh 到期当成 1970 已过期。
+    #[test]
+    fn build_auth_obj_normalizes_seconds_refresh_expires_at() {
+        let refreshed = 1_798_117_978_307_i64;
+        let expires_at = refreshed + 2_419_200_000_i64;
+        let refresh_secs = (refreshed + 2_591_999_000_i64) / 1000;
+        let refresh_ms = refresh_secs * 1000;
+        let expected_in = (refresh_ms - refreshed) / 1000;
+
+        // 账号顶层秒级
+        let top = json!({
+            "uid": "u-sec-top",
+            "access_token": "tok",
+            "refresh_token": "rt",
+            "expiresAt": expires_at,
+            "refreshExpiresAt": refresh_secs,
+            "refreshedAt": refreshed,
+            "auth_raw": { "sessionState": "s", "scope": "acr" }
+        });
+        let auth = build_auth_obj(&top);
+        assert_eq!(auth["refreshExpiresAt"], json!(refresh_ms));
+        assert_eq!(auth["refreshExpiresIn"], json!(expected_in));
+
+        // auth_raw 内层秒级：保留该键但就地归一，不让旧秒值留在 auth 文件里。
+        let inner = json!({
+            "uid": "u-sec-inner",
+            "access_token": "tok",
+            "refresh_token": "rt",
+            "expiresAt": expires_at,
+            "refreshedAt": refreshed,
+            "auth_raw": { "refreshExpiresAt": refresh_secs, "expiresIn": 2_419_200 }
+        });
+        let auth = build_auth_obj(&inner);
+        assert_eq!(auth["refreshExpiresAt"], json!(refresh_ms));
+        assert_eq!(auth["refreshExpiresIn"], json!(expected_in));
+    }

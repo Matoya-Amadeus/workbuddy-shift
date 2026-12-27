@@ -136,6 +136,16 @@ pub(super) fn export_last_refresh_time(acc: &Value, now: i64) -> i64 {
         .unwrap_or(0)
 }
 
+/// 秒 / 毫秒时间戳归一：历史导入或旧记录里的 `refreshExpiresAt` 可能是秒级，而官方
+/// auth 文件按毫秒读取；`<= 0` 与毫秒值原样保留（不改变既有占位/回退口径）。
+fn normalize_expiry_ts(value: i64) -> i64 {
+    if value > 0 && value < 100_000_000_000 {
+        value.saturating_mul(1000)
+    } else {
+        value
+    }
+}
+
 /// 从账号库记录构造官方 auth 字段。对照 server.py `build_auth_obj`。
 pub fn build_auth_obj(acc: &Value) -> Value {
     let mut obj: Map<String, Value> = Map::new();
@@ -201,13 +211,25 @@ pub fn build_auth_obj(acc: &Value) -> Value {
         let refresh_exp = obj
             .get("refreshExpiresAt")
             .and_then(Value::as_i64)
+            .map(normalize_expiry_ts)
             .or_else(|| {
                 raw.and_then(|r| r.get("refreshExpiresAt"))
                     .and_then(Value::as_i64)
+                    .map(normalize_expiry_ts)
             })
-            .or_else(|| acc.get("refreshExpiresAt").and_then(Value::as_i64))
+            .or_else(|| {
+                acc.get("refreshExpiresAt")
+                    .and_then(Value::as_i64)
+                    .map(normalize_expiry_ts)
+            })
             .unwrap_or(expires_at);
-        if !obj.contains_key("refreshExpiresAt") {
+        if let Some(existing) = obj.get("refreshExpiresAt").and_then(Value::as_i64) {
+            // auth_raw 内层自带 refreshExpiresAt 时保留该键，但秒级值就地归一为毫秒。
+            let normalized = normalize_expiry_ts(existing);
+            if normalized != existing {
+                obj.insert("refreshExpiresAt".to_string(), json!(normalized));
+            }
+        } else if !obj.contains_key("refreshExpiresAt") {
             obj.insert("refreshExpiresAt".to_string(), json!(refresh_exp));
         }
         obj.insert(
