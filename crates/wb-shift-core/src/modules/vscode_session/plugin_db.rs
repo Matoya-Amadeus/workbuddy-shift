@@ -299,6 +299,53 @@ fn has_column(conn: &Connection, table: &str, column: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 插件 5.x 会话库中「明确 Gone」的会话 id 集合（只读）。
+///
+/// 口径与 IDE 通道 `SessionRowState::Gone`（#149/#153）一致：只认行级正向证据——
+/// 同 id 行已删除 / 已归档，或归属已变成别的账号；查无此行、缺库 / 缺表 / 查询失败
+/// 都返回空（交回旧目录树判断，不误删尚未迁移的旧会话）。
+pub(crate) fn gone_session_ids_in(db: &Path, uid: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    if !is_safe_uid(uid) || !db.is_file() {
+        return out;
+    }
+    let Some(conn) = open_read_only(db) else {
+        return out;
+    };
+    if !has_table(&conn, "conversations") {
+        return out;
+    }
+    let mut conditions: Vec<&str> = Vec::new();
+    if has_column(&conn, "conversations", "deleted_at") {
+        conditions.push("COALESCE(deleted_at, 0) != 0");
+    }
+    if has_column(&conn, "conversations", "archived_at") {
+        conditions.push("COALESCE(archived_at, 0) != 0");
+    }
+    if has_column(&conn, "conversations", "user_id") {
+        conditions.push("(user_id IS NOT NULL AND TRIM(user_id) != '' AND user_id != ?1)");
+    }
+    if conditions.is_empty() {
+        return out;
+    }
+    let sql = format!(
+        "SELECT id FROM conversations WHERE {}",
+        conditions.join(" OR ")
+    );
+    let Ok(mut statement) = conn.prepare(&sql) else {
+        return out;
+    };
+    let Ok(rows) = statement.query_map(params![uid], |row| row.get::<_, String>(0)) else {
+        return out;
+    };
+    for id in rows.flatten() {
+        if is_safe_conversation_id(&id) {
+            out.insert(id);
+        }
+    }
+    out
+}
+
 /// 读取某账号的插件 5.x 会话库行（只读；缺库 / 缺表 / 查询失败一律返回空表）。
 ///
 /// - 只取 `user_id = uid` 且未删除 / 未归档的行；

@@ -191,14 +191,24 @@ fn merge_plugin_db_sessions(value: &mut Value, root: &Path, uid: &str, projects:
         return;
     };
     let rows = super::plugin_db::load_rows_in(&db, uid);
+    // 旧目录树里「同 id 在插件 5.x 库已有已删 / 已归档 / 归属别的账号」的行按 #149/#153
+    // 同口径剔除；查无此行（未迁移）或不完整库时一律保留，不误删旧会话。
+    let gone_ids = super::plugin_db::gone_session_ids_in(&db, uid);
+    let Some(sessions) = value.get_mut("sessions").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if !gone_ids.is_empty() {
+        sessions.retain(|row| {
+            row.get("id")
+                .and_then(Value::as_str)
+                .is_none_or(|id| !gone_ids.contains(id))
+        });
+    }
     if rows.is_empty() {
         return;
     }
     let bodies = super::plugin_db::body_index(projects);
     let existing_buckets = super::plugin_db::history_bucket_names(VSCODE_STORE, root, uid);
-    let Some(sessions) = value.get_mut("sessions").and_then(Value::as_array_mut) else {
-        return;
-    };
     let legacy_has_history: HashMap<String, bool> = sessions
         .iter()
         .filter_map(|row| {

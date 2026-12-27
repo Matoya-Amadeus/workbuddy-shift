@@ -161,6 +161,9 @@ fn plugin_db_rows_merge_with_legacy_and_dispatch_by_provider() {
     write_legacy_conversation(&fx, PDB_LEGACY_ONLY, "纯旧目录会话");
     write_legacy_conversation(&fx, PDB_CBC_HEX, "旧目录里的旧标题");
     write_legacy_conversation(&fx, PDB_IDE4_WITH_DIR, "旧目录标题");
+    // 这两个 id 在 5.x 库里有 deleted / archived 行：旧目录树里的同名行必须被剔除。
+    write_legacy_conversation(&fx, PDB_DELETED_ID, "已删旧会话");
+    write_legacy_conversation(&fx, PDB_ARCHIVED_ID, "已归档旧会话");
     fx.write_body(PDB_CBC_UUID);
     fx.write_body(PDB_CBC_HEX);
     create_plugin_db(&fx, PDB_UID);
