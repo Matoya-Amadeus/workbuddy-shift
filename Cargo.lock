@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "companion-core"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "companion-desktop"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "block2",
  "companion-runtime",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "companion-runtime"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "companion-core",
  "fs2",
@@ -5734,7 +5734,7 @@ dependencies = [
 
 [[package]]
 name = "wb-shift-core"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -5760,7 +5760,7 @@ dependencies = [
 
 [[package]]
 name = "wb-shift-server"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "axum",
  "rust-embed",
@@ -6508,7 +6508,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "workbuddy-shift-desktop"
-version = "0.10.8"
+version = "0.10.9"
 dependencies = [
  "base64 0.22.1",
  "companion-desktop",

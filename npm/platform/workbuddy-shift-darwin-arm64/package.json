@@ -1,6 +1,6 @@
 {
   "name": "workbuddy-shift-darwin-arm64",
-  "version": "0.10.8",
+  "version": "0.10.9",
   "description": "workbuddy-shift platform binary (darwin-arm64)",
   "os": [
     "darwin"
