@@ -327,7 +327,7 @@ pub(super) fn preview_group_item(context: &SyncContext<'_>, group: &LinkGroup) -
         let reason = if migrated_legacy {
             "该组有成员已转为插件 5.x JSONL 正文（旧 4.x 会话继续使用），增量同步将在后续版本支持"
         } else {
-            "VS Code 插件 5.x 会话库当前仅支持列表与预览，复制与同步将在后续版本支持"
+            "VS Code 插件 5.x 会话库当前支持列表、预览与复制，增量同步将在后续版本支持"
         };
         (
             SyncVerdict::Unknown,
