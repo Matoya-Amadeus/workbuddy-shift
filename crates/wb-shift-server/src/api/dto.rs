@@ -594,6 +594,14 @@ pub(crate) struct PrepareCodebuddyIdeLoginRequest {
     pub(crate) account_id: String,
 }
 
+/// `POST /api/clients/prepare-vscode-ext-login` —— 为指定账号在 VS Code CodeBuddy 插件中
+/// 原生登录准备登录页；字段与 Tauri command `prepare_vscode_ext_login(account_id)` 逐字一致。
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(crate) struct PrepareVscodeExtLoginRequest {
+    pub(crate) account_id: String,
+}
+
 // ---------------------------------------------------------------------------
 // 存储管理（T3）
 // ---------------------------------------------------------------------------

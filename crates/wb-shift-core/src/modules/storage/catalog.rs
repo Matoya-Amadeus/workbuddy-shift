@@ -241,6 +241,7 @@ fn tool_categories(
                     (name.starts_with("workbuddy-desktop") && name.ends_with(".info"))
                         || name.starts_with("workbuddy-login-")
                         || name.starts_with("ide-login-")
+                        || name.starts_with("vscode-ext-login-")
                 });
             if is_login_backup && path.is_file() {
                 login_units.push(Unit {

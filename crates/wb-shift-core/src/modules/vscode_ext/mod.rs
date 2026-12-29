@@ -22,12 +22,12 @@ use std::time::Instant;
 use crate::modules::account::{self, get_str};
 use crate::modules::auth_file::build_account_obj;
 use crate::modules::codebuddy_cn_ide::{match_account_for_token, parse_token_from_secret};
-use crate::modules::config::{atomic_write, now_ms, store_dir};
+use crate::modules::config::{atomic_write, atomic_write_bytes, now_ms, store_dir};
 use crate::modules::process;
 use crate::modules::variant::codebuddy_domain_for;
 use crate::modules::vscode_cn_inject::{
-    has_secret_row_for, inject_secret_for, read_secret_for, state_db_path_for,
-    VscodeSafeStorageTarget,
+    existing_state_db_path_for, has_secret_row_for, inject_secret_for, read_secret_for,
+    remove_auth_secret_rows_for, state_db_path_for, VscodeSafeStorageTarget,
 };
 
 const STATE_FILE: &str = "vscode_ext.json";
@@ -43,7 +43,7 @@ const PAYLOAD_ID: &str = "Tencent-Cloud.coding-copilot";
 ///
 /// 目录解析是**唯一扩展点**：目前仅支持官方 `Code`，暂不处理 Insiders / Cursor /
 /// 便携版 `--user-data-dir`，如需扩展只需替换 `data_dir_resolver`。
-const VSCODE_TARGET: VscodeSafeStorageTarget = VscodeSafeStorageTarget {
+pub(crate) const VSCODE_TARGET: VscodeSafeStorageTarget = VscodeSafeStorageTarget {
     data_dir_resolver: vscode_data_dir,
     display_name: "VS Code",
     secret_item_prefix_extension_id: EXTENSION_ID,
@@ -75,6 +75,58 @@ fn vscode_data_dir() -> Option<PathBuf> {
 /// VS Code state.vscdb 路径。
 pub fn vscode_ext_state_db_path() -> Option<PathBuf> {
     state_db_path_for(&VSCODE_TARGET)
+}
+
+/// 只读定位现有 VS Code `state.vscdb`（不创建目录/文件）；不存在返回 `None`。
+pub(crate) fn existing_state_db_path() -> Option<PathBuf> {
+    existing_state_db_path_for(&VSCODE_TARGET, None)
+}
+
+/// 只删除 CodeBuddy 插件登录 secret 行（本地登出、不吊销服务端会话）。
+pub(crate) fn remove_ext_auth_secret_rows() -> Result<Vec<String>, String> {
+    remove_auth_secret_rows_for(&VSCODE_TARGET, None)
+}
+
+/// 清除 `vscode_ext.json` 里的 `activeAccountId` 回退来源；返回修改前的原始字节，
+/// 供失败回滚恢复（文件原本不存在时返回 `None`）。
+pub(crate) fn clear_active_account_state() -> Result<Option<Vec<u8>>, String> {
+    let path = state_path();
+    let previous = match std::fs::read(&path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(format!(
+                "读取 VS Code 插件本地状态失败（{}）：{error}",
+                path.display()
+            ))
+        }
+    };
+    if previous.is_none() {
+        return Ok(None);
+    }
+    let mut state = load_state();
+    let Some(obj) = state.as_object_mut() else {
+        return Ok(previous);
+    };
+    if obj.remove("activeAccountId").is_none() {
+        return Ok(previous);
+    }
+    obj.insert("updatedAt".to_string(), json!(now_ms()));
+    save_state(&state)?;
+    Ok(previous)
+}
+
+/// 回滚 [`clear_active_account_state`] 的改动：恢复原文件字节（原本不存在则删除文件）。
+pub(crate) fn restore_active_account_state(previous: Option<&[u8]>) {
+    let path = state_path();
+    match previous {
+        Some(bytes) => {
+            let _ = atomic_write_bytes(&path, bytes);
+        }
+        None => {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }
 
 fn state_path() -> PathBuf {
@@ -319,10 +371,12 @@ pub fn build_ext_session_json(acc: &Value, existing: Option<&str>) -> String {
 }
 
 mod detect;
+mod launch;
 mod status;
 mod switch;
 
 pub use detect::{active_ext_uid, detect_current_account};
+pub(crate) use launch::open_vscode;
 pub use status::{is_vscode_running, status};
 #[allow(unused_imports)]
 pub(crate) use switch::validate_switch_target;
@@ -345,4 +399,5 @@ mod tests {
     // 启动后存活探测用例（缺陷二）：测的是 `status.rs` 的 `launch_vscode_with`，
     // 与切换语义无关；单开文件也让 `tests/switch.rs` 留在长文件阈值内。
     include!("tests/status.rs");
+    include!("tests/state.rs");
 }

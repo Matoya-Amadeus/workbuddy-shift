@@ -48,11 +48,13 @@ mod execute;
 mod ide_legacy_auth;
 mod ide_login;
 mod plan;
+mod vscode_ext_login;
 
 pub use client_login::prepare_workbuddy_login;
 pub use execute::{switch_account, switch_account_with_tasks};
 pub use ide_login::prepare_codebuddy_ide_login;
 pub use plan::{recovery_blocking_detail, recovery_blocks_startup, recovery_report_json};
+pub use vscode_ext_login::prepare_vscode_ext_login;
 
 #[cfg(test)]
 mod tests {
