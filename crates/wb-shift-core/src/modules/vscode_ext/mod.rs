@@ -22,7 +22,7 @@ use std::time::Instant;
 use crate::modules::account::{self, get_str};
 use crate::modules::auth_file::build_account_obj;
 use crate::modules::codebuddy_cn_ide::{match_account_for_token, parse_token_from_secret};
-use crate::modules::config::{atomic_write, now_ms, store_dir};
+use crate::modules::config::{atomic_write, atomic_write_bytes, now_ms, store_dir};
 use crate::modules::process;
 use crate::modules::variant::codebuddy_domain_for;
 use crate::modules::vscode_cn_inject::{
@@ -121,8 +121,7 @@ pub(crate) fn restore_active_account_state(previous: Option<&[u8]>) {
     let path = state_path();
     match previous {
         Some(bytes) => {
-            let text = String::from_utf8_lossy(bytes);
-            let _ = atomic_write(&path, &text);
+            let _ = atomic_write_bytes(&path, bytes);
         }
         None => {
             let _ = std::fs::remove_file(&path);
@@ -400,4 +399,5 @@ mod tests {
     // 启动后存活探测用例（缺陷二）：测的是 `status.rs` 的 `launch_vscode_with`，
     // 与切换语义无关；单开文件也让 `tests/switch.rs` 留在长文件阈值内。
     include!("tests/status.rs");
+    include!("tests/state.rs");
 }

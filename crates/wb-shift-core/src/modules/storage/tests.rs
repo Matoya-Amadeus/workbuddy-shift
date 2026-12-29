@@ -284,13 +284,37 @@ fn login_backups_are_listed_as_deletable_category() {
     .expect("写 WorkBuddy 登录页准备备份");
     std::fs::write(backups.join("ide-login-cn-1-state.vscdb"), b"db")
         .expect("写 IDE 登录页准备备份");
+    std::fs::write(backups.join("vscode-ext-login-1-state.vscdb"), b"db")
+        .expect("写 VS Code 插件登录页准备备份");
+    std::fs::write(
+        backups.join("vscode-ext-login-1-Tencent-Cloud.coding-copilot@vscode.info"),
+        b"{}",
+    )
+    .expect("写 VS Code 插件宿主登录态备份");
     std::fs::write(backups.join("unrelated.txt"), b"x").expect("写无关文件");
 
     let catalog = catalog::catalog(&sandbox.roots, WbVariant::Cn, "");
     let category =
         catalog::find(&catalog.categories, "tool.login-backups").expect("登录态备份分类");
     assert!(category.deletable, "登录态备份应可清理");
-    assert_eq!(category.units.len(), 2, "只列登录态备份文件");
+    assert_eq!(category.units.len(), 4, "只列登录态备份文件");
+    let names: Vec<_> = category
+        .units
+        .iter()
+        .filter_map(|unit| unit.path.file_name().and_then(|n| n.to_str()))
+        .collect();
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("vscode-ext-login-") && n.ends_with("state.vscdb")),
+        "VS Code 插件 state.vscdb 备份必须可清理"
+    );
+    assert!(
+        names
+            .iter()
+            .any(|n| n.starts_with("vscode-ext-login-") && n.ends_with(".info")),
+        "VS Code 插件宿主 .info 备份必须可清理"
+    );
     assert!(category.note.contains("成功后即删"), "说明保留策略");
 }
 

@@ -1,11 +1,12 @@
 //! 「在 VS Code 中登录该账号」的登录前准备（切号被拦后的恢复辅助入口）。
 //!
-//! 插件 5.x 的登录态是 VS Code `User/globalStorage/state.vscdb` 的 secret 行
-//! （`secret://{"extensionId":"tencent-cloud.coding-copilot","key":"Tencent-Cloud.coding-copilot.new.accessToken"}`），
-//! 没有额外的扩展宿主登录态文件。流程与 `prepare_codebuddy_ide_login` 同构：目标已是
-//! live 账号 → 只打开/聚焦；否则优雅关闭 VS Code → 备份 `state.vscdb(+wal/shm)`、
-//! 清 `activeAccountId` 回退来源、只删插件 auth secret 行 → 重新打开进登录页；任一步
-//! 失败恢复备份、尽量重开并如实报告。
+//! 插件 5.x 的登录态由两处组成：VS Code `User/globalStorage/state.vscdb` 的 secret 行
+//! （`secret://{"extensionId":"tencent-cloud.coding-copilot","key":"Tencent-Cloud.coding-copilot.new.accessToken"}`）
+//! 与扩展宿主本地文件 `CodeBuddyExtension/Data/Public/auth/Tencent-Cloud.coding-copilot@vscode.info`
+//! （实测只删 secret 行时插件启动会从该文件恢复登录态）。流程与 `prepare_codebuddy_ide_login`
+//! 同构：目标已是 live 账号 → 只打开/聚焦；否则优雅关闭 VS Code → 备份 `state.vscdb(+wal/shm)`
+//! 并移开扩展宿主 auth 文件、清 `activeAccountId` 回退来源、只删插件 auth secret 行 →
+//! 重新打开进登录页；任一步失败按序恢复备份与移开文件、尽量重开并如实报告。
 //!
 //! 不保存登录态快照，不写凭据，不登记/变更所有权槽，不吊销服务端会话；遵守
 //! 「官方客户端持有期间 Shift 不后台续期」的设计，不触碰续期闸门。
