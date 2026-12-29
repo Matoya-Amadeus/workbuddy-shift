@@ -310,3 +310,50 @@ async fn plugin_db_copy_does_not_take_over_legacy_ide4_rows() {
     let dst_conn = Connection::open(&dst_db).unwrap();
     assert_eq!(dst_conn.query_row("SELECT COUNT(*) FROM conversations", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
 }
+
+#[tokio::test]
+async fn plugin_db_copy_refuses_target_db_with_foreign_owner_rows() {
+    let _lock = crate::modules::TEST_ENV_LOCK.lock().await;
+    let fx = PluginCopyFixture::new("foreign-owner");
+    let src_db = fx.create_db(DB_SRC_UID, 562);
+    let dst_db = fx.create_db(DB_DST_UID, 562);
+    fx.insert_cbc_row(&src_db, DB_SRC_UID, DB_SRC_UUID);
+    fx.write_body("proj-a", DB_SRC_UUID, "正文");
+    // 目标库混入了别的账号的行：目标 DB 归属不再等于目标账号。
+    let conn = Connection::open(&dst_db).unwrap();
+    conn.execute(
+        "INSERT INTO conversations (id, user_id, workspace, workspace_key, created_at, last_message_at, runtime_provider, runtime_session_id)
+         VALUES ('foreign-conv', 'uid-plugin-foreign', 'e:/x', 'uri-v1:x', 1, 1, 'cbc', 'foreign-conv')",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let report = copy_sessions_in_with(
+        VSCODE_STORE,
+        VSCODE_COPY,
+        &fx.root,
+        &fx.backup,
+        DB_SRC_UID,
+        DB_DST_UID,
+        &[CopyItem {
+            workspace_hash: DB_WORKSPACE_HASH.to_string(),
+            conversation_id: DB_SRC_UUID.to_string(),
+            project_key: None,
+            store: Some(super::plugin_db::STORE_DB.to_string()),
+        }],
+    )
+    .unwrap();
+    assert!(report["copied"].as_array().is_some_and(|a| a.is_empty()), "{report}");
+    let err = report["errors"][0]["error"].as_str().unwrap_or("");
+    assert!(err.contains("归属"), "应明确拒绝归属不符的目标库：{report}");
+    let names: Vec<String> = std::fs::read_dir(fx.projects.join("proj-a"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec![format!("{DB_SRC_UUID}.jsonl")],
+        "被拒绝时不得写出新 JSONL"
+    );
+}

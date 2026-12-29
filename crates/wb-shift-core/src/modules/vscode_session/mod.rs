@@ -202,6 +202,7 @@ mod list;
 mod paths;
 pub(crate) mod plugin_db;
 pub(crate) mod plugin_db_copy;
+pub(crate) mod plugin_db_gate;
 mod remap;
 mod workspace_names;
 

@@ -16,6 +16,7 @@ use crate::modules::rewrite::{rewrite_ids_in_line, rewrite_ids_in_text};
 use crate::modules::session::SessionPaths;
 use crate::modules::session_link::{ContentSnapshot, LinkMember, SyncMode};
 use crate::modules::vscode_session::plugin_db::db_path_in;
+use crate::modules::vscode_session::plugin_db_gate::verify_target_db_owner;
 use crate::modules::vscode_session::VSCODE_STORE;
 
 /// 覆盖同步要写入的正文：来源正文里的会话 id 逐行精确改写成目标 id。
@@ -111,6 +112,7 @@ pub(super) fn execute_plugin_db_sync(
     let Some(db) = db_path_in(VSCODE_STORE, root, &plan.target_uid) else {
         return Err("目标账号插件 5.x 会话库不存在，已停止同步".to_string());
     };
+    verify_target_db_owner(&db, &plan.target_uid)?;
     let target_id = &plan.target_conversation_id;
     let written = match plan.mode {
         SyncMode::FastForward => {

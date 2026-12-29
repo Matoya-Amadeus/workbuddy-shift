@@ -270,7 +270,7 @@ pub(crate) fn history_bucket_names(
     out
 }
 
-fn open_read_only(path: &Path) -> Option<Connection> {
+pub(crate) fn open_read_only(path: &Path) -> Option<Connection> {
     let conn = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -280,7 +280,7 @@ fn open_read_only(path: &Path) -> Option<Connection> {
     Some(conn)
 }
 
-fn has_table(conn: &Connection, name: &str) -> bool {
+pub(crate) fn has_table(conn: &Connection, name: &str) -> bool {
     conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
         params![name],

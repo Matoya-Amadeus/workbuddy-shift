@@ -11,6 +11,7 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 
 use super::plugin_db::{body_index, db_path_in, default_projects_root, PROVIDER_CBC, STORE_DB};
+use super::plugin_db_gate::verify_target_db_owner;
 use super::{is_hex32, CopyItem, VSCODE_STORE};
 use crate::modules::config::now_ms;
 use crate::modules::rewrite::rewrite_ids_in_line;
@@ -226,6 +227,7 @@ pub(crate) fn copy_plugin_db_item(
     if dst_db == src_db {
         return Err("源与目标插件会话库相同，无需复制".to_string());
     }
+    verify_target_db_owner(&dst_db, target_uid)?;
     let written_body = write_rewritten_body(&body, old_id, &new_id)?;
     if let Err(error) = insert_target_rows(&dst_db, target_uid, &new_id, &row) {
         let _ = std::fs::remove_file(&written_body);
