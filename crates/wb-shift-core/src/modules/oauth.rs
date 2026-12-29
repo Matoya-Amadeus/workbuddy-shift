@@ -37,12 +37,30 @@ struct OAuthInfo {
     /// 为什么不放在账号库里：这是**一次登录请求**的属性，不是账号的属性；轮询记录本来就
     /// 只存在于进程内存（`OAUTH_STATES`），进程重启即失效，与既有语义一致。
     relogin: Option<String>,
+    /// 本轮轮询是否正在进行（单飞标记）：`true` 时其它并发轮询直接返回未完成，
+    /// 不再重复调用 `/auth/token?state=`（避免同一 state 并发换出多份凭据）。
+    polling: bool,
 }
 
 static OAUTH_STATES: OnceLock<Mutex<HashMap<String, OAuthInfo>>> = OnceLock::new();
 
 fn oauth_states() -> &'static Mutex<HashMap<String, OAuthInfo>> {
     OAUTH_STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 单飞守卫：轮询函数无论成功、失败还是提前返回，离开作用域时都清掉 `polling` 标记。
+struct OAuthPollingGuard<'a> {
+    login_id: &'a str,
+}
+
+impl Drop for OAuthPollingGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut map) = locks::guard(oauth_states(), "登录") {
+            if let Some(info) = map.get_mut(self.login_id) {
+                info.polling = false;
+            }
+        }
+    }
 }
 
 /// 申请 state 的 URL（域名、前缀、platform 全部取自档位）。
@@ -153,6 +171,7 @@ async fn begin_login(variant: WbVariant, relogin_target: Option<String>) -> Resu
             result: None,
             error: None,
             relogin: relogin_target,
+            polling: false,
         },
     );
     drop(map);
@@ -197,6 +216,27 @@ fn domain_mismatch_error(variant: WbVariant, domain: &str) -> Option<String> {
 /// 写回目标由发起时记下的 `relogin` 决定：有目标 → 原位重登（只改那一条记录，UID / 档位
 /// 不一致拒写）；无目标 → 首次添加（既有按 uid 合并语义，逐字不变）。
 pub async fn oauth_poll(login_id: &str) -> Value {
+    oauth_poll_with(
+        login_id,
+        |url: String| async move { http_request(&url, "GET", None, None).await },
+        |url: String, headers: HashMap<String, String>| async move {
+            http_request(&url, "GET", None, Some(&headers)).await
+        },
+    )
+    .await
+}
+
+async fn oauth_poll_with<Tok, FutTok, Acc, FutAcc>(
+    login_id: &str,
+    fetch_token: Tok,
+    fetch_account: Acc,
+) -> Value
+where
+    Tok: FnOnce(String) -> FutTok,
+    FutTok: std::future::Future<Output = Value>,
+    Acc: FnOnce(String, HashMap<String, String>) -> FutAcc,
+    FutAcc: std::future::Future<Output = Value>,
+{
     let (state, variant, relogin_target) = {
         let Ok(mut map) = locks::guard(oauth_states(), "登录") else {
             return json!({"done": true, "error": "登录状态锁已损坏，请重启 WorkBuddy Shift 后重新发起登录"});
@@ -207,17 +247,24 @@ pub async fn oauth_poll(login_id: &str) -> Value {
         if info.done {
             return json!({"done": true, "result": info.result.clone(), "error": info.error.clone()});
         }
+        // 单飞：同一 loginId 的上一次轮询还在换 token，其它并发轮询直接返回未完成，
+        // 不再并发调用 `/auth/token?state=`（避免同一 state 换出多份凭据）。
+        if info.polling {
+            return json!({"done": false});
+        }
         if now_secs() > info.expires_at {
             info.done = true;
             info.error = Some("登录超时".to_string());
             return json!({"done": true, "error": "登录超时"});
         }
+        info.polling = true;
         // 用发起档位拼域名与 platform，不跟随当前列表档位。
         (info.state.clone(), info.variant, info.relogin.clone())
     };
+    let _polling_guard = OAuthPollingGuard { login_id };
 
     let url = oauth_token_url(variant, &state);
-    let resp = http_request(&url, "GET", None, None).await;
+    let resp = fetch_token(url).await;
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 && code != 200 {
         return json!({"done": false});
@@ -248,7 +295,7 @@ pub async fn oauth_poll(login_id: &str) -> Value {
     if !domain.is_empty() {
         headers.insert("X-Domain".to_string(), domain.to_string());
     }
-    let acc_resp = http_request(&account_url, "GET", None, Some(&headers)).await;
+    let acc_resp = fetch_account(account_url, headers).await;
     let acc_data = acc_resp.get("data").cloned().unwrap_or_else(|| json!({}));
 
     let profile_domain = acc_data
@@ -368,173 +415,5 @@ fn oauth_profile_email(profile: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn oauth_profile_without_email_does_not_use_nickname_or_uid() {
-        let profile = json!({"uid": "u-1", "nickname": "同名用户"});
-        assert_eq!(oauth_profile_email(&profile), None);
-    }
-
-    #[test]
-    fn oauth_profile_keeps_factual_email() {
-        let profile = json!({"email": " user@example.com "});
-        assert_eq!(
-            oauth_profile_email(&profile).as_deref(),
-            Some("user@example.com")
-        );
-    }
-
-    /// 国际版必须带 `platform=workbuddy-ai` 且走国际版端点；国内版保持原样。
-    #[test]
-    fn oauth_urls_follow_the_initiating_variant() {
-        assert_eq!(
-            oauth_state_url(WbVariant::Cn),
-            format!(
-                "{}/v2/plugin/auth/state?platform={}",
-                WbVariant::Cn.api_endpoint(),
-                WbVariant::Cn.oauth_platform()
-            )
-        );
-        assert_eq!(
-            oauth_state_url(WbVariant::Ai),
-            format!(
-                "{}/v2/plugin/auth/state?platform=workbuddy-ai",
-                WbVariant::Ai.api_endpoint()
-            )
-        );
-        assert!(oauth_state_url(WbVariant::Ai).contains("workbuddy-ai"));
-        assert!(!oauth_state_url(WbVariant::Cn).contains("workbuddy-ai"));
-
-        assert_eq!(
-            oauth_token_url(WbVariant::Ai, "st-1"),
-            format!(
-                "{}/v2/plugin/auth/token?state=st-1",
-                WbVariant::Ai.api_endpoint()
-            )
-        );
-        assert_eq!(
-            oauth_account_url(WbVariant::Ai, "st-1"),
-            format!(
-                "{}/v2/plugin/login/account?state=st-1",
-                WbVariant::Ai.api_endpoint()
-            )
-        );
-        assert_eq!(
-            oauth_account_url(WbVariant::Cn, "st-1"),
-            format!(
-                "{}/v2/plugin/login/account?state=st-1",
-                WbVariant::Cn.api_endpoint()
-            )
-        );
-    }
-
-    /// 每个 loginId 独立记录发起档位：轮询时不得被其它档位的登录影响。
-    #[test]
-    fn oauth_state_records_its_own_variant() {
-        let cn_id = format!("test-cn-{}", uuid::Uuid::new_v4().simple());
-        let ai_id = format!("test-ai-{}", uuid::Uuid::new_v4().simple());
-        let mut map = oauth_states().lock().unwrap();
-        for (id, variant) in [(&cn_id, WbVariant::Cn), (&ai_id, WbVariant::Ai)] {
-            map.insert(
-                id.clone(),
-                OAuthInfo {
-                    variant,
-                    state: "state-1".to_string(),
-                    expires_at: now_secs() + OAUTH_TIMEOUT_SECONDS,
-                    done: false,
-                    result: None,
-                    error: None,
-                    relogin: None,
-                },
-            );
-        }
-        assert_eq!(map.get(&cn_id).unwrap().variant, WbVariant::Cn);
-        assert_eq!(map.get(&ai_id).unwrap().variant, WbVariant::Ai);
-        assert_eq!(
-            map.get(&cn_id).unwrap().relogin,
-            None,
-            "默认添加不带重登目标"
-        );
-        map.remove(&cn_id);
-        map.remove(&ai_id);
-    }
-
-    /// 原位重登的目标只影响**那一次**登录：其它 loginId 仍是「添加账号」语义。
-    #[test]
-    fn oauth_state_keeps_relogin_target_per_login() {
-        let relogin_id = format!("test-relogin-{}", uuid::Uuid::new_v4().simple());
-        let add_id = format!("test-add-{}", uuid::Uuid::new_v4().simple());
-        let mut map = oauth_states().lock().unwrap();
-        for (id, relogin) in [(&relogin_id, Some("id-a".to_string())), (&add_id, None)] {
-            map.insert(
-                id.clone(),
-                OAuthInfo {
-                    variant: WbVariant::Cn,
-                    state: "state-1".to_string(),
-                    expires_at: now_secs() + OAUTH_TIMEOUT_SECONDS,
-                    done: false,
-                    result: None,
-                    error: None,
-                    relogin,
-                },
-            );
-        }
-        assert_eq!(
-            map.get(&relogin_id).unwrap().relogin.as_deref(),
-            Some("id-a")
-        );
-        assert_eq!(map.get(&add_id).unwrap().relogin, None);
-        map.remove(&relogin_id);
-        map.remove(&add_id);
-    }
-
-    /// 原位重登的入口校验：账号不存在 / 空 id / 档位不符都要在**扫码之前**失败，
-    /// 且错误文案要能指导用户下一步。
-    ///
-    /// `lookup` 由用例注入：这些分支在发起 state 请求之前就返回，因此既不联网，
-    /// 也不会读真实账号库（`find_account` 只在生产入口里用）。
-    #[test]
-    fn relogin_start_rejects_bad_targets_before_any_request() {
-        let empty =
-            validate_relogin_target(WbVariant::Cn, "   ", |_| None).expect_err("空 id 必须报错");
-        assert!(empty.contains("缺少"), "实际：{empty}");
-
-        let missing =
-            validate_relogin_target(WbVariant::Cn, "id-a", |_| None).expect_err("不存在必须报错");
-        assert!(missing.contains("不存在"), "实际：{missing}");
-
-        let cn_account = json!({"id": "id-a", "uid": "uid-a", "variant": "cn"});
-        let cross = validate_relogin_target(WbVariant::Ai, "id-a", |id| {
-            (id == "id-a").then(|| cn_account.clone())
-        })
-        .expect_err("档位不符必须报错");
-        assert!(
-            cross.contains("国内版") && cross.contains("国际版"),
-            "必须点名两侧档位，实际：{cross}"
-        );
-
-        // 正常路径返回 trim 后的 id（写回时按它定位记录）。
-        let ok = validate_relogin_target(WbVariant::Cn, "  id-a ", |id| {
-            (id == "id-a").then(|| cn_account.clone())
-        })
-        .expect("同档位必须放行");
-        assert_eq!(ok, "id-a");
-    }
-
-    #[test]
-    fn domain_mismatch_is_rejected_per_variant() {
-        // AI 发起：CN 域名的响应必须拒绝。
-        assert!(domain_mismatch_error(WbVariant::Ai, "www.codebuddy.cn").is_some());
-        assert!(domain_mismatch_error(WbVariant::Ai, "www.workbuddy.cn").is_some());
-        assert!(domain_mismatch_error(WbVariant::Ai, "www.workbuddy.ai").is_none());
-        assert!(domain_mismatch_error(WbVariant::Ai, "").is_none());
-
-        // CN 发起：AI 域名的响应必须拒绝。
-        assert!(domain_mismatch_error(WbVariant::Cn, "www.workbuddy.ai").is_some());
-        assert!(domain_mismatch_error(WbVariant::Cn, "www.codebuddy.cn").is_none());
-        assert!(domain_mismatch_error(WbVariant::Cn, "www.workbuddy.cn").is_none());
-        assert!(domain_mismatch_error(WbVariant::Cn, "").is_none());
-    }
-}
+#[path = "oauth_tests.rs"]
+mod tests;
