@@ -49,6 +49,7 @@ mod exec;
 mod index;
 mod liveness;
 mod plan;
+mod plugin_db_sync;
 mod preview;
 mod register;
 
@@ -76,4 +77,5 @@ mod tests {
     include!("tests/restore.rs");
     include!("tests/plugin_db.rs");
     include!("tests/plugin_db_ghost.rs");
+    include!("tests/plugin_db_sync.rs");
 }

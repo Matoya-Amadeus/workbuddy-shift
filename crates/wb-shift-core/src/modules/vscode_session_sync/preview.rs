@@ -307,8 +307,8 @@ pub(super) fn preview_group_item(context: &SyncContext<'_>, group: &LinkGroup) -
         &mask,
     );
     let decision = session_link::decide_sync(&source_content, &target_content, &baseline);
-    // 阶段①只读：插件 5.x 会话库（共用 JSONL）只支持列表与预览，不开放任何写入模式；
-    // 复制 / 关联 / 增量同步随后续小 PR 落地后再按真实判定给出可勾选模式。
+    // 阶段③：两侧都是插件 5.x JSONL 会话（非旧 4.x 32-hex 迁移组）时按真实判定开放模式；
+    // 旧 4.x 迁移组（hex32）与新旧混合组仍只读，避免写路径越界。
     let db_sessions: Vec<&str> = [
         (&context.source_uid, &source_member.session_id),
         (&context.target_uid, &target_member.session_id),
@@ -317,17 +317,17 @@ pub(super) fn preview_group_item(context: &SyncContext<'_>, group: &LinkGroup) -
     .filter(|(uid, session_id)| context.is_plugin_db_session(uid, session_id))
     .map(|(_, session_id)| session_id.as_str())
     .collect();
-    let readonly_db = !db_sessions.is_empty();
+    let migrated_legacy = db_sessions
+        .iter()
+        .any(|session_id| is_hex32_session_id(session_id));
+    let both_db = context.is_plugin_db_session(context.source_uid, &source_member.session_id)
+        && context.is_plugin_db_session(context.target_uid, &target_member.session_id);
+    let readonly_db = !db_sessions.is_empty() && (migrated_legacy || !both_db);
     let (verdict, reason, modes, actionable, default_checked) = if readonly_db {
-        // 旧 4.x 会话在 5.x 里继续使用后会转成 `cbc` JSONL（同 id 旧目录更旧）：读侧已按
-        // JSONL 取正文，写路径仍是旧目录树，阶段①不能开放写入，文案与 5.x 新会话区分。
-        let migrated_legacy = db_sessions
-            .iter()
-            .any(|session_id| is_hex32_session_id(session_id));
         let reason = if migrated_legacy {
             "该组有成员已转为插件 5.x JSONL 正文（旧 4.x 会话继续使用），增量同步将在后续版本支持"
         } else {
-            "VS Code 插件 5.x 会话库当前支持列表、预览与复制，增量同步将在后续版本支持"
+            "该组混合了插件 5.x 会话库与旧目录树成员，增量同步将在后续版本支持"
         };
         (
             SyncVerdict::Unknown,

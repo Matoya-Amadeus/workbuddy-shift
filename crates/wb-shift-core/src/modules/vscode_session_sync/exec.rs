@@ -14,11 +14,15 @@ pub(super) fn execute_sync_item(
     plan: &SyncItemPlan,
 ) -> Result<Value, String> {
     let mode = plan.mode;
-    let value = match mode {
-        SyncMode::FastForward => fast_forward(paths, plan)?,
-        SyncMode::Overwrite | SyncMode::UnifyOverwrite => overwrite(paths, plan)?,
-        // 插件侧没有 sessions 表、不感知归档状态，永不产生状态同步计划。
-        SyncMode::StatusOnly => return Err("当前客户端不支持仅同步归档，已拒绝".to_string()),
+    let value = if plan.plugin_db_root.is_some() {
+        super::plugin_db_sync::execute_plugin_db_sync(paths, plan)?
+    } else {
+        match mode {
+            SyncMode::FastForward => fast_forward(paths, plan)?,
+            SyncMode::Overwrite | SyncMode::UnifyOverwrite => overwrite(paths, plan)?,
+            // 插件侧没有 sessions 表、不感知归档状态，永不产生状态同步计划。
+            SyncMode::StatusOnly => return Err("当前客户端不支持仅同步归档，已拒绝".to_string()),
+        }
     };
     // 走到这里说明正文与基线都已落盘。失败只记日志：索引写不进去最多让归属回退到
     // 文件自身 uid，绝不能把一次已经成功的同步报告成失败。
