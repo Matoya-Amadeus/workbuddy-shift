@@ -18,7 +18,7 @@ use crate::modules::account;
 use crate::modules::config::{http_request, norm_ts, now_ms, now_secs, OAUTH_TIMEOUT_SECONDS};
 use crate::modules::locks;
 use crate::modules::relogin;
-use crate::modules::variant::WbVariant;
+use crate::modules::variant::{HostOs, WbVariant};
 
 struct OAuthInfo {
     /// 发起登录时的档位：轮询必须沿用该档位拼域名与 `platform`，否则会拿着
@@ -40,6 +40,87 @@ struct OAuthInfo {
 }
 
 static OAUTH_STATES: OnceLock<Mutex<HashMap<String, OAuthInfo>>> = OnceLock::new();
+
+/// 实验 A（#159）：按官方客户端 5.13.2 抓包基准对齐 OAuth 请求头。
+///
+/// 刻意**不带 `X-Device-Token`**：设备令牌无法由 Shift 合成，先隔离其余头，
+/// 用「补齐 A 后是否仍复现 30 秒 12153」判断设备令牌是否为决定因素。
+/// 国际版保持原行为，避免污染未复现的通道。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OAuthEndpointKind {
+    State,
+    Token,
+    Account,
+}
+
+const OAUTH_CN_USER_AGENT: &str = "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0";
+const OAUTH_CN_CLIENT_VERSION: &str = "5.13.2";
+
+pub(crate) fn oauth_request_headers(
+    variant: WbVariant,
+    kind: OAuthEndpointKind,
+    access_token: Option<&str>,
+) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    let domain = variant
+        .api_endpoint()
+        .trim_start_matches("https://")
+        .to_string();
+    if variant == WbVariant::Ai {
+        if kind == OAuthEndpointKind::Account {
+            if let Some(token) = access_token {
+                headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+            }
+            headers.insert("X-Domain".to_string(), domain);
+        }
+        return headers;
+    }
+    headers.insert("User-Agent".to_string(), OAUTH_CN_USER_AGENT.to_string());
+    headers.insert(
+        "Accept".to_string(),
+        "application/json, text/plain, */*".to_string(),
+    );
+    let platform = match HostOs::current() {
+        HostOs::Windows => "windows",
+        HostOs::Macos => "macos",
+        HostOs::Linux => "linux",
+    };
+    headers.insert("X-Client-Platform".to_string(), platform.to_string());
+    headers.insert("X-Client-Product".to_string(), "WorkBuddy".to_string());
+    headers.insert(
+        "X-Client-Version".to_string(),
+        OAUTH_CN_CLIENT_VERSION.to_string(),
+    );
+    headers.insert("X-Product".to_string(), "SaaS".to_string());
+    headers.insert("X-Custom-Channel-Id".to_string(), "unknown".to_string());
+    headers.insert("X-Request-ID".to_string(), uuid::Uuid::new_v4().to_string());
+    match kind {
+        OAuthEndpointKind::State | OAuthEndpointKind::Token => {
+            for name in [
+                "X-No-Authorization",
+                "X-No-User-Id",
+                "X-No-Enterprise-Id",
+                "X-No-Department-Info",
+                "X-No-Tenant-Id",
+            ] {
+                headers.insert(name.to_string(), "true".to_string());
+            }
+            if kind == OAuthEndpointKind::State {
+                headers.insert("X-Domain".to_string(), domain);
+            }
+        }
+        OAuthEndpointKind::Account => {
+            for name in ["X-No-User-Id", "X-No-Enterprise-Id", "X-No-Department-Info"] {
+                headers.insert(name.to_string(), "true".to_string());
+            }
+            headers.insert("X-Domain".to_string(), domain);
+            if let Some(token) = access_token {
+                headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+            }
+        }
+    }
+    headers
+}
 
 fn oauth_states() -> &'static Mutex<HashMap<String, OAuthInfo>> {
     OAUTH_STATES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -119,7 +200,8 @@ fn validate_relogin_target(
 async fn begin_login(variant: WbVariant, relogin_target: Option<String>) -> Result<Value, String> {
     let login_id = format!("wb_{}", uuid::Uuid::new_v4().simple());
     let url = oauth_state_url(variant);
-    let resp = http_request(&url, "POST", Some(json!({})), None).await;
+    let headers = oauth_request_headers(variant, OAuthEndpointKind::State, None);
+    let resp = http_request(&url, "POST", Some(json!({})), Some(&headers)).await;
     let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
     let state = data
         .get("state")
@@ -217,7 +299,8 @@ pub async fn oauth_poll(login_id: &str) -> Value {
     };
 
     let url = oauth_token_url(variant, &state);
-    let resp = http_request(&url, "GET", None, None).await;
+    let token_headers = oauth_request_headers(variant, OAuthEndpointKind::Token, None);
+    let resp = http_request(&url, "GET", None, Some(&token_headers)).await;
     let code = resp.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
     if code != 0 && code != 200 {
         return json!({"done": false});
@@ -240,14 +323,7 @@ pub async fn oauth_poll(login_id: &str) -> Value {
 
     // 拉取账号信息
     let account_url = oauth_account_url(variant, &state);
-    let mut headers = HashMap::new();
-    headers.insert(
-        "Authorization".to_string(),
-        format!("Bearer {access_token}"),
-    );
-    if !domain.is_empty() {
-        headers.insert("X-Domain".to_string(), domain.to_string());
-    }
+    let headers = oauth_request_headers(variant, OAuthEndpointKind::Account, Some(&access_token));
     let acc_resp = http_request(&account_url, "GET", None, Some(&headers)).await;
     let acc_data = acc_resp.get("data").cloned().unwrap_or_else(|| json!({}));
 
@@ -368,173 +444,5 @@ fn oauth_profile_email(profile: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn oauth_profile_without_email_does_not_use_nickname_or_uid() {
-        let profile = json!({"uid": "u-1", "nickname": "同名用户"});
-        assert_eq!(oauth_profile_email(&profile), None);
-    }
-
-    #[test]
-    fn oauth_profile_keeps_factual_email() {
-        let profile = json!({"email": " user@example.com "});
-        assert_eq!(
-            oauth_profile_email(&profile).as_deref(),
-            Some("user@example.com")
-        );
-    }
-
-    /// 国际版必须带 `platform=workbuddy-ai` 且走国际版端点；国内版保持原样。
-    #[test]
-    fn oauth_urls_follow_the_initiating_variant() {
-        assert_eq!(
-            oauth_state_url(WbVariant::Cn),
-            format!(
-                "{}/v2/plugin/auth/state?platform={}",
-                WbVariant::Cn.api_endpoint(),
-                WbVariant::Cn.oauth_platform()
-            )
-        );
-        assert_eq!(
-            oauth_state_url(WbVariant::Ai),
-            format!(
-                "{}/v2/plugin/auth/state?platform=workbuddy-ai",
-                WbVariant::Ai.api_endpoint()
-            )
-        );
-        assert!(oauth_state_url(WbVariant::Ai).contains("workbuddy-ai"));
-        assert!(!oauth_state_url(WbVariant::Cn).contains("workbuddy-ai"));
-
-        assert_eq!(
-            oauth_token_url(WbVariant::Ai, "st-1"),
-            format!(
-                "{}/v2/plugin/auth/token?state=st-1",
-                WbVariant::Ai.api_endpoint()
-            )
-        );
-        assert_eq!(
-            oauth_account_url(WbVariant::Ai, "st-1"),
-            format!(
-                "{}/v2/plugin/login/account?state=st-1",
-                WbVariant::Ai.api_endpoint()
-            )
-        );
-        assert_eq!(
-            oauth_account_url(WbVariant::Cn, "st-1"),
-            format!(
-                "{}/v2/plugin/login/account?state=st-1",
-                WbVariant::Cn.api_endpoint()
-            )
-        );
-    }
-
-    /// 每个 loginId 独立记录发起档位：轮询时不得被其它档位的登录影响。
-    #[test]
-    fn oauth_state_records_its_own_variant() {
-        let cn_id = format!("test-cn-{}", uuid::Uuid::new_v4().simple());
-        let ai_id = format!("test-ai-{}", uuid::Uuid::new_v4().simple());
-        let mut map = oauth_states().lock().unwrap();
-        for (id, variant) in [(&cn_id, WbVariant::Cn), (&ai_id, WbVariant::Ai)] {
-            map.insert(
-                id.clone(),
-                OAuthInfo {
-                    variant,
-                    state: "state-1".to_string(),
-                    expires_at: now_secs() + OAUTH_TIMEOUT_SECONDS,
-                    done: false,
-                    result: None,
-                    error: None,
-                    relogin: None,
-                },
-            );
-        }
-        assert_eq!(map.get(&cn_id).unwrap().variant, WbVariant::Cn);
-        assert_eq!(map.get(&ai_id).unwrap().variant, WbVariant::Ai);
-        assert_eq!(
-            map.get(&cn_id).unwrap().relogin,
-            None,
-            "默认添加不带重登目标"
-        );
-        map.remove(&cn_id);
-        map.remove(&ai_id);
-    }
-
-    /// 原位重登的目标只影响**那一次**登录：其它 loginId 仍是「添加账号」语义。
-    #[test]
-    fn oauth_state_keeps_relogin_target_per_login() {
-        let relogin_id = format!("test-relogin-{}", uuid::Uuid::new_v4().simple());
-        let add_id = format!("test-add-{}", uuid::Uuid::new_v4().simple());
-        let mut map = oauth_states().lock().unwrap();
-        for (id, relogin) in [(&relogin_id, Some("id-a".to_string())), (&add_id, None)] {
-            map.insert(
-                id.clone(),
-                OAuthInfo {
-                    variant: WbVariant::Cn,
-                    state: "state-1".to_string(),
-                    expires_at: now_secs() + OAUTH_TIMEOUT_SECONDS,
-                    done: false,
-                    result: None,
-                    error: None,
-                    relogin,
-                },
-            );
-        }
-        assert_eq!(
-            map.get(&relogin_id).unwrap().relogin.as_deref(),
-            Some("id-a")
-        );
-        assert_eq!(map.get(&add_id).unwrap().relogin, None);
-        map.remove(&relogin_id);
-        map.remove(&add_id);
-    }
-
-    /// 原位重登的入口校验：账号不存在 / 空 id / 档位不符都要在**扫码之前**失败，
-    /// 且错误文案要能指导用户下一步。
-    ///
-    /// `lookup` 由用例注入：这些分支在发起 state 请求之前就返回，因此既不联网，
-    /// 也不会读真实账号库（`find_account` 只在生产入口里用）。
-    #[test]
-    fn relogin_start_rejects_bad_targets_before_any_request() {
-        let empty =
-            validate_relogin_target(WbVariant::Cn, "   ", |_| None).expect_err("空 id 必须报错");
-        assert!(empty.contains("缺少"), "实际：{empty}");
-
-        let missing =
-            validate_relogin_target(WbVariant::Cn, "id-a", |_| None).expect_err("不存在必须报错");
-        assert!(missing.contains("不存在"), "实际：{missing}");
-
-        let cn_account = json!({"id": "id-a", "uid": "uid-a", "variant": "cn"});
-        let cross = validate_relogin_target(WbVariant::Ai, "id-a", |id| {
-            (id == "id-a").then(|| cn_account.clone())
-        })
-        .expect_err("档位不符必须报错");
-        assert!(
-            cross.contains("国内版") && cross.contains("国际版"),
-            "必须点名两侧档位，实际：{cross}"
-        );
-
-        // 正常路径返回 trim 后的 id（写回时按它定位记录）。
-        let ok = validate_relogin_target(WbVariant::Cn, "  id-a ", |id| {
-            (id == "id-a").then(|| cn_account.clone())
-        })
-        .expect("同档位必须放行");
-        assert_eq!(ok, "id-a");
-    }
-
-    #[test]
-    fn domain_mismatch_is_rejected_per_variant() {
-        // AI 发起：CN 域名的响应必须拒绝。
-        assert!(domain_mismatch_error(WbVariant::Ai, "www.codebuddy.cn").is_some());
-        assert!(domain_mismatch_error(WbVariant::Ai, "www.workbuddy.cn").is_some());
-        assert!(domain_mismatch_error(WbVariant::Ai, "www.workbuddy.ai").is_none());
-        assert!(domain_mismatch_error(WbVariant::Ai, "").is_none());
-
-        // CN 发起：AI 域名的响应必须拒绝。
-        assert!(domain_mismatch_error(WbVariant::Cn, "www.workbuddy.ai").is_some());
-        assert!(domain_mismatch_error(WbVariant::Cn, "www.codebuddy.cn").is_none());
-        assert!(domain_mismatch_error(WbVariant::Cn, "www.workbuddy.cn").is_none());
-        assert!(domain_mismatch_error(WbVariant::Cn, "").is_none());
-    }
-}
+#[path = "oauth_tests.rs"]
+mod tests;
