@@ -193,6 +193,7 @@
             ns: Some(crate::modules::usage_origin::IdeClientSource::VSCode.namespace()),
             source_content: snapshot.clone(),
             target_content: snapshot,
+            plugin_db_root: None,
         }
     }
 

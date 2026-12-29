@@ -101,10 +101,27 @@ fn pdb_create_db(fixture: &Fixture, uid: &str) -> PathBuf {
     conn.execute_batch(
         "CREATE TABLE conversations (
             id TEXT PRIMARY KEY, user_id TEXT NOT NULL, workspace TEXT NOT NULL,
-            workspace_key TEXT, workspace_display_name TEXT, type TEXT, title TEXT,
-            custom_title TEXT, created_at INTEGER, last_message_at INTEGER,
-            deleted_at INTEGER, archived_at INTEGER, runtime_provider TEXT
-        );",
+            display_cwd TEXT, workspace_key TEXT, workspace_uri TEXT, workspace_authority TEXT,
+            workspace_display_name TEXT, type TEXT NOT NULL DEFAULT 'craft',
+            title TEXT NOT NULL DEFAULT '', custom_title TEXT,
+            created_at INTEGER NOT NULL, last_message_at INTEGER NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0, pinned_at INTEGER, pinned_changed_at INTEGER,
+            deleted_at INTEGER, archived_at INTEGER, status TEXT NOT NULL DEFAULT 'Pending',
+            is_playground INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 0,
+            updated_by TEXT, runtime_provider TEXT, runtime_session_id TEXT,
+            fork_source_id TEXT, fork_source_request_id TEXT,
+            discovery_empty INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE conversation_runtime_sources (
+            user_id TEXT NOT NULL, authority TEXT NOT NULL, provider TEXT NOT NULL,
+            runtime_session_id TEXT NOT NULL, conversation_id TEXT NOT NULL,
+            registered_at INTEGER NOT NULL,
+            PRIMARY KEY (user_id, authority, provider, runtime_session_id)
+        );
+        CREATE TABLE catalog_metadata (
+            singleton INTEGER PRIMARY KEY, epoch INTEGER, head_revision INTEGER, schema_version INTEGER
+        );
+        INSERT INTO catalog_metadata (singleton, epoch, head_revision, schema_version) VALUES (1, 1, 10, 1);",
     )
     .unwrap();
     path
@@ -332,7 +349,7 @@ fn pdb_write_group(paths: &SessionPaths, group_id: &str, src_id: &str, dst_id: &
 }
 
 #[tokio::test]
-async fn plugin_db_preview_is_read_only_and_ghost_rows_do_not_keep_groups() {
+async fn plugin_db_preview_without_baseline_is_unknown_and_ghost_rows_do_not_keep_groups() {
     let _env_lock = crate::modules::TEST_ENV_LOCK.lock().await;
     let fixture = Fixture::new("plugin-db-preview");
     let home = fixture.base.join("sbox-home");
@@ -355,12 +372,12 @@ async fn plugin_db_preview_is_read_only_and_ghost_rows_do_not_keep_groups() {
     assert_eq!(groups.len(), 1, "JSONL 正文存在的 DB 组应被列出：{report}");
     let group = &groups[0];
     assert_eq!(group["title"], json!("DB源标题"), "{report}");
-    assert_eq!(group["verdict"], json!("unknown"), "阶段①只读：{report}");
-    assert_eq!(group["availableModes"], json!([]), "阶段①不得开放写入模式：{report}");
+    assert_eq!(group["verdict"], json!("unknown"), "{report}");
+    assert_eq!(group["availableModes"], json!([]), "{report}");
     assert_eq!(group["defaultChecked"], json!(false), "{report}");
     assert!(
-        group["reason"].as_str().unwrap_or("").contains("5.x"),
-        "原因必须说明 5.x 只读阶段：{report}"
+        group["reason"].as_str().unwrap_or("").contains("上次一致"),
+        "无基线时按真实判定给出原因，而非阶段①只读占位：{report}"
     );
     assert_eq!(group["recordCount"]["source"], json!(2), "{report}");
     assert_eq!(group["recordCount"]["target"], json!(2), "{report}");

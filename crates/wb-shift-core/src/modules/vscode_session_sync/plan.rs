@@ -170,6 +170,8 @@ pub(crate) struct SyncItemPlan {
     pub(super) ns: Option<&'static str>,
     pub(super) source_content: ContentSnapshot,
     pub(super) target_content: ContentSnapshot,
+    /// 插件 5.x 会话库数据根（`Some` 表示本项走 JSONL 正文读写与目标账号 DB 更新）。
+    pub(super) plugin_db_root: Option<PathBuf>,
 }
 
 /// 单条同步选择的校验结果。
@@ -226,31 +228,50 @@ pub(super) fn plan_sync_item(
     ) else {
         return skip("对应的会话已失效，检查结果已失效".to_string());
     };
-    if context.is_plugin_db_session(context.source_uid, &source_member.session_id)
-        || context.is_plugin_db_session(context.target_uid, &target_member.session_id)
-    {
-        return skip("VS Code 插件 5.x 会话库的增量同步将在后续版本支持，本次未写入".to_string());
+    let source_is_db = context.is_plugin_db_session(context.source_uid, &source_member.session_id);
+    let target_is_db = context.is_plugin_db_session(context.target_uid, &target_member.session_id);
+    if (source_is_db || target_is_db) && !(source_is_db && target_is_db) {
+        return skip(
+            "该组混合了插件 5.x 会话库与旧目录树成员，增量同步将在后续版本支持".to_string(),
+        );
     }
-    let (Some(source_dir), Some(target_dir)) = (
-        context.dir_of(context.source_uid, &source_member.session_id),
-        context.dir_of(context.target_uid, &target_member.session_id),
-    ) else {
-        return skip("找不到会话所在的工作区，检查结果已失效".to_string());
-    };
+    let db_sync = source_is_db && target_is_db;
+    if db_sync
+        && (is_hex32_session_id(&source_member.session_id)
+            || is_hex32_session_id(&target_member.session_id))
+    {
+        return skip("该组含旧 4.x 迁移会话（32 位 hex），增量同步将在后续版本支持".to_string());
+    }
     // 重新加载正文、基线与判定，再与凭据逐项核对；任一变化都跳过（含显式覆盖）。
     // 比较口径与预览一致（同组 id 全遮蔽，issue #46 / #49）：否则执行复核会重新判成分歧，
     // 用户看到的是「预览说可同步、点下去被跳过」。
     let mask = session_link::GroupMask::of(group);
-    let source_content = vscode_session_link::read_session_content_masking(
-        &source_dir,
-        &source_member.session_id,
-        mask.ids(),
-    );
-    let target_content = vscode_session_link::read_session_content_masking(
-        &target_dir,
-        &target_member.session_id,
-        mask.ids(),
-    );
+    let (source_dir, target_dir, source_content, target_content) = if db_sync {
+        (
+            PathBuf::new(),
+            PathBuf::new(),
+            context.content_of_masked(context.source_uid, &source_member.session_id, mask.ids()),
+            context.content_of_masked(context.target_uid, &target_member.session_id, mask.ids()),
+        )
+    } else {
+        let (Some(source_dir), Some(target_dir)) = (
+            context.dir_of(context.source_uid, &source_member.session_id),
+            context.dir_of(context.target_uid, &target_member.session_id),
+        ) else {
+            return skip("找不到会话所在的工作区，检查结果已失效".to_string());
+        };
+        let source_content = vscode_session_link::read_session_content_masking(
+            &source_dir,
+            &source_member.session_id,
+            mask.ids(),
+        );
+        let target_content = vscode_session_link::read_session_content_masking(
+            &target_dir,
+            &target_member.session_id,
+            mask.ids(),
+        );
+        (source_dir, target_dir, source_content, target_content)
+    };
     let baseline = session_link::load_pair_baseline(
         context.paths,
         group,
@@ -318,7 +339,12 @@ pub(super) fn plan_sync_item(
             .map(|client| client.namespace()),
         source_content: source_snapshot.clone(),
         target_content: target_snapshot.clone(),
+        plugin_db_root: db_sync.then(|| context.root.to_path_buf()),
     }))
+}
+
+fn is_hex32_session_id(session_id: &str) -> bool {
+    session_id.len() == 32 && session_id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// 规划一条新增消息文件：确定性 id + 冲突 salt 重试（design §6.1）。
