@@ -76,7 +76,7 @@ pub(super) fn source_location(
             workspace_hash: location.workspace_hash,
             conversation_id: session_id.to_string(),
             project_key: Some(location.project_key),
-            store: None,
+            store: location.store.map(str::to_string),
         }),
         Some(_) => Err("来源会话内容缺失或无法确认".to_string()),
         None => Err("来源会话索引已不存在".to_string()),

@@ -101,6 +101,7 @@ pub(crate) fn copy_sessions_in_with(
     }
 
     let mut errors: Vec<Value> = Vec::new();
+    let mut copied: Vec<Value> = Vec::new();
 
     // R6-07 写入点 3/4：插件/IDE **复制**的归属交接。boundary 在函数开头取一次，
     // 整批条目共用同一个时刻——它们都是「本次批量复制」的产物，同一批里先后差几毫秒
@@ -120,14 +121,16 @@ pub(crate) fn copy_sessions_in_with(
     let mut missing_projects: Vec<String> = Vec::new();
     for item in items {
         if spec == VSCODE_STORE && item.store.as_deref() == Some(super::plugin_db::STORE_DB) {
-            // 插件 5.x 会话库（`Data/<uid>/VSCode/codebuddy.db` + 共用 JSONL）的复制是
-            // 独立通道，本阶段只做只读列表/预览，写路径随后续小 PR 落地。
-            errors.push(json!({
-                "workspaceHash": item.workspace_hash,
-                "conversationId": item.conversation_id,
-                "store": super::plugin_db::STORE_DB,
-                "error": "VS Code 插件 5.x 会话库的复制将在后续版本支持，本次未复制",
-            }));
+            // 插件 5.x 会话库（`Data/<uid>/VSCode/codebuddy.db` + 共用 JSONL）走独立复制通道。
+            match super::plugin_db_copy::copy_plugin_db_item(root, source_uid, target_uid, item) {
+                Ok(outcome) => copied.push(outcome),
+                Err(error) => errors.push(json!({
+                    "workspaceHash": item.workspace_hash,
+                    "conversationId": item.conversation_id,
+                    "store": super::plugin_db::STORE_DB,
+                    "error": error,
+                })),
+            }
             continue;
         }
         let workspace_hash = item.workspace_hash.trim();
@@ -203,7 +206,6 @@ pub(crate) fn copy_sessions_in_with(
         states.insert(key, state);
     }
 
-    let mut copied: Vec<Value> = Vec::new();
     for item in &prepared {
         let key = item.state_key();
         let Some(state) = states.get_mut(&key) else {

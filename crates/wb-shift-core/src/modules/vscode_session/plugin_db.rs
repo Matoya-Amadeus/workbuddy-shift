@@ -31,10 +31,10 @@ use super::{SessionStoreSpec, VSCODE_STORE};
 /// 列表行里标记「新版会话库」的 `store` 取值（与 IDE 通道同形）。
 pub(crate) const STORE_DB: &str = "db";
 
-const DB_FILE: &str = "codebuddy.db";
+pub(crate) const DB_FILE: &str = "codebuddy.db";
 const PROJECTS_HOME_DIR: &str = ".codebuddy";
 const PROJECTS_SUBDIR: &str = "projects";
-const PROVIDER_CBC: &str = "cbc";
+pub(crate) const PROVIDER_CBC: &str = "cbc";
 const BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 插件 5.x 会话库路径：`<root>/<uid>/VSCode/codebuddy.db`（只对 VS Code 插件数据仓）。

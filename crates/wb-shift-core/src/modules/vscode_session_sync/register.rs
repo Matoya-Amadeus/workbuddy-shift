@@ -19,6 +19,8 @@ pub(crate) struct SessionLocation {
     /// 工作区桶目录名（不透明，仅作定位与展示）。
     pub(crate) workspace_hash: String,
     pub(crate) content: ContentState,
+    /// 存储通道：`Jsonl` 定位（插件 5.x DB 行）为 `Some("db")`，旧目录树为 `None`。
+    pub(crate) store: Option<&'static str>,
 }
 
 /// Resolve one explicitly identified session without consulting the client's active login UID.
@@ -53,17 +55,24 @@ pub(crate) fn session_location_and_content_with_projects(
 ) -> Option<SessionLocation> {
     let scan = conversation_index_scan_with_projects(spec, root, uid, projects);
     let locator = scan.locators.get(conversation_id)?;
-    let content = match &locator.content {
-        LocatorContent::Jsonl(path) => session_link::read_content_snapshot(path, conversation_id),
+    let (content, store) = match &locator.content {
+        LocatorContent::Jsonl(path) => (
+            session_link::read_content_snapshot(path, conversation_id),
+            Some(vscode_session::plugin_db::STORE_DB),
+        ),
         LocatorContent::HistoryDir => {
             let dir = conversation_dir(spec, root, uid, locator, conversation_id);
-            vscode_session_link::read_session_content(&dir, conversation_id)
+            (
+                vscode_session_link::read_session_content(&dir, conversation_id),
+                None,
+            )
         }
     };
     Some(SessionLocation {
         project_key: locator.project_key.clone(),
         workspace_hash: locator.workspace_hash.clone(),
         content,
+        store,
     })
 }
 

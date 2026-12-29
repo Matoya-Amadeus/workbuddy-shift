@@ -201,6 +201,7 @@ mod index_merge;
 mod list;
 mod paths;
 pub(crate) mod plugin_db;
+pub(crate) mod plugin_db_copy;
 mod remap;
 mod workspace_names;
 
@@ -241,4 +242,5 @@ mod tests {
     include!("tests/remap.rs");
     include!("tests/workspace_names.rs");
     include!("tests/plugin_db.rs");
+    include!("tests/plugin_db_copy.rs");
 }
