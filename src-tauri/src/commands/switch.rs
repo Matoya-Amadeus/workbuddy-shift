@@ -19,11 +19,14 @@ use wb_shift_core::modules::{session, switch};
 /// `automationTaskIds`（ISS-05）：切号弹窗勾选的定时任务 id 列表；缺省 `null` 保持旧行为
 /// （同步全部启用任务），空数组表示本次不同步任何定时任务。
 ///
+/// `automationOverwriteEnabled`（#115）：可选，缺省 `false`（保持旧行为：目标已有同名启用
+/// 任务时跳过）。仅当用户显式勾选「同时更新同名启用任务」时传 `true`。
+///
 /// async + spawn_blocking：切换中关闭/启动 WorkBuddy 会阻塞数十秒，
 /// 若在同步 command（主线程）执行会卡死整个 UI（loading 遮罩无法渲染）。
 ///
 /// **为什么这里允许 `too_many_arguments`**（第 9 节四项）：
-/// 1. **理由**：9 个参数就是 Tauri IPC 的请求面，逐字对应 `SwitchRequest` 的字段；收成 struct 会改变
+/// 1. **理由**：10 个参数就是 Tauri IPC 的请求面，逐字对应 `SwitchRequest` 的字段；收成 struct 会改变
 ///    IPC 形状（`check-command-routes.mjs` 逐条比对命令名/路径/DTO），前端与 WebUI 两条通道要一起改，
 ///    而本轮只做增量参数，不动既有契约。
 /// 2. **影响**：最坏的错法是把 `archive_claimed`（认领后是否补齐归档）与 `confirm_large_sessions`
@@ -31,7 +34,7 @@ use wb_shift_core::modules::{session, switch};
 ///    两者都有 `Option<bool>` 缺省 false，写反不会 panic，只会静默改变行为。
 /// 3. **后续计划**：下一轮把 `archiveClaimed` / `confirmLargeSessions` 合成一个显式的
 ///    `SwitchExtras { archive_claimed, confirm_large_sessions }`（缺省值在 core 侧展开），
-///    届时参数降到 7 个以内并删除本条豁免。
+///    届时参数降到 8 个以内并删除本条豁免。
 /// 4. **登记位置**：本注释 + AGENTS.md 第 9 节豁免索引表。
 #[allow(clippy::too_many_arguments)]
 #[tauri::command(rename_all = "camelCase")]
@@ -45,6 +48,7 @@ pub async fn switch_account(
     archive_claimed: Option<bool>,
     confirm_large_sessions: Option<bool>,
     automation_task_ids: Option<Vec<String>>,
+    automation_overwrite_enabled: Option<bool>,
 ) -> Result<Value, String> {
     if account_id.trim().is_empty() {
         return Err("缺少 accountId".to_string());
@@ -60,6 +64,7 @@ pub async fn switch_account(
     let archive_claimed = archive_claimed.unwrap_or(false);
     let confirm_large_sessions = confirm_large_sessions.unwrap_or(false);
     let automation_task_ids_closure = automation_task_ids.clone();
+    let automation_overwrite_enabled = automation_overwrite_enabled.unwrap_or(false);
     // 切换流程会 move 走 app（进度回调），复位要用的句柄先留一份。
     #[cfg(desktop)]
     let rearm_app = app.clone();
@@ -79,6 +84,7 @@ pub async fn switch_account(
             Some(archive_claimed),
             confirm_large_sessions,
             automation_task_ids_closure.as_deref(),
+            automation_overwrite_enabled,
         )
     })
     .await

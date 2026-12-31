@@ -378,13 +378,27 @@ pub fn sync_selected(
     variant: WbVariant,
     selected: Option<&[String]>,
 ) -> Value {
+    sync_selected_with(source_uid, target_uid, variant, selected, false)
+}
+
+/// [`sync_selected`] 的可选覆盖版本：`overwrite_enabled_same_name = true` 时，目标账号已有的
+/// 同名**启用**任务按 [`COPY_COLUMNS`] 被来源配置覆盖（保留目标行 id / 归属 / 创建时间），
+/// 而不是跳过。默认 `false` 与旧行为逐字一致。
+pub fn sync_selected_with(
+    source_uid: &str,
+    target_uid: &str,
+    variant: WbVariant,
+    selected: Option<&[String]>,
+    overwrite_enabled_same_name: bool,
+) -> Value {
     let paths = SessionPaths::for_variant(variant);
-    sync_at_selected(
+    sync_at_with(
         &paths.store_root,
         &paths.workbuddy_db(),
         source_uid,
         target_uid,
         selected,
+        overwrite_enabled_same_name,
     )
 }
 
@@ -400,6 +414,18 @@ pub fn sync_at_selected(
     source_uid: &str,
     target_uid: &str,
     selected: Option<&[String]>,
+) -> Value {
+    sync_at_with(store_root, db, source_uid, target_uid, selected, false)
+}
+
+/// [`sync_at_selected`] 的可选覆盖版本（注入路径便于单测）。
+pub fn sync_at_with(
+    store_root: &Path,
+    db: &Path,
+    source_uid: &str,
+    target_uid: &str,
+    selected: Option<&[String]>,
+    overwrite_enabled_same_name: bool,
 ) -> Value {
     if source_uid.trim().is_empty() || target_uid.trim().is_empty() {
         return report(
@@ -486,6 +512,7 @@ pub fn sync_at_selected(
     let mut copied: Vec<Value> = Vec::new();
     let mut paused: Vec<Value> = Vec::new();
     let mut skipped: Vec<Value> = Vec::new();
+    let mut updated: Vec<Value> = Vec::new();
     let targets = column_names(&conn, "automations");
     let now = now_ms();
 
@@ -556,27 +583,20 @@ pub fn sync_at_selected(
         }
         // 源任务 ACTIVE。
         if duplicate.has_active {
-            skipped.push(json!({"name": task.name, "reason": "目标账号已有同名启用任务"}));
-            continue;
-        }
-        let copy_result = if let Some(target_id) = duplicate.paused_id.as_deref() {
-            // 目标有同名暂停任务 → 复用该行（恢复启用并覆盖配置），解决往返切号全跳过。
-            resume_existing(&tx, &row, &targets, target_id, target_uid, now)
-                .map(|()| (target_id.to_string(), true))
-        } else {
-            insert_copy(&tx, &row, &targets, target_uid, now, "ACTIVE")
-                .map(|new_id| (new_id, false))
-        };
-        match copy_result {
-            Ok((target_id, resumed)) => {
-                let mut item = json!({"id": target_id, "name": task.name});
-                if resumed {
-                    item["resumed"] = json!(true);
-                }
-                copied.push(item);
-            }
-            Err(error) => {
-                // 单条失败整批回滚：宁可一条都不复制，也不要半个批次。
+            // 默认保持旧行为：跳过并提示目标已有同名启用任务。
+            // 仅在用户显式勾选「同时更新同名启用任务」时，才按 COPY_COLUMNS 覆盖目标那条启用行。
+            let overwrite_target = if overwrite_enabled_same_name {
+                duplicate.active_id.as_deref()
+            } else {
+                None
+            };
+            let Some(target_id) = overwrite_target else {
+                skipped.push(json!({"name": task.name, "reason": "目标账号已有同名启用任务"}));
+                continue;
+            };
+            if let Err(error) = overwrite_existing(&tx, &row, &targets, target_id, target_uid, now)
+            {
+                // 单条失败整批回滚：已覆盖的行随事务一起回滚，源任务保持 ACTIVE。
                 drop(tx);
                 return report(
                     false,
@@ -586,6 +606,37 @@ pub fn sync_at_selected(
                     skipped,
                     Some(error),
                 );
+            }
+            updated.push(json!({"id": target_id, "name": task.name}));
+        } else {
+            let copy_result = if let Some(target_id) = duplicate.paused_id.as_deref() {
+                // 目标有同名暂停任务 → 复用该行（恢复启用并覆盖配置），解决往返切号全跳过。
+                resume_existing(&tx, &row, &targets, target_id, target_uid, now)
+                    .map(|()| (target_id.to_string(), true))
+            } else {
+                insert_copy(&tx, &row, &targets, target_uid, now, "ACTIVE")
+                    .map(|new_id| (new_id, false))
+            };
+            match copy_result {
+                Ok((target_id, resumed)) => {
+                    let mut item = json!({"id": target_id, "name": task.name});
+                    if resumed {
+                        item["resumed"] = json!(true);
+                    }
+                    copied.push(item);
+                }
+                Err(error) => {
+                    // 单条失败整批回滚：宁可一条都不复制，也不要半个批次。
+                    drop(tx);
+                    return report(
+                        false,
+                        Some(backup_text),
+                        Vec::new(),
+                        Vec::new(),
+                        skipped,
+                        Some(error),
+                    );
+                }
             }
         }
         if tx
@@ -608,7 +659,12 @@ pub fn sync_at_selected(
             Some(format!("自动化任务同步失败：{error}")),
         );
     }
-    report(true, Some(backup_text), copied, paused, skipped, None)
+    let mut out = report(true, Some(backup_text), copied, paused, skipped, None);
+    // 只有真正覆盖了同名启用任务才出现 `updated` 键；未勾选/无覆盖时输出与旧版逐字节一致。
+    if !updated.is_empty() {
+        out["updated"] = json!(updated);
+    }
+    out
 }
 
 /// 勾选集合里的一条任务（`status` 取源任务当前状态：ACTIVE / PAUSED）。
@@ -646,6 +702,8 @@ fn selected_task_at(conn: &Connection, source_uid: &str, id: &str) -> Option<Sel
 struct SameNameState {
     exists: bool,
     has_active: bool,
+    /// 首个同名启用行的 id（`overwrite_enabled_same_name` 时仅覆盖这一条）。
+    active_id: Option<String>,
     paused_id: Option<String>,
 }
 
@@ -653,6 +711,7 @@ fn target_same_name_state(conn: &Connection, target_uid: &str, name: &str) -> Sa
     let mut state = SameNameState {
         exists: false,
         has_active: false,
+        active_id: None,
         paused_id: None,
     };
     let Ok(mut stmt) = conn.prepare(
@@ -670,6 +729,9 @@ fn target_same_name_state(conn: &Connection, target_uid: &str, name: &str) -> Sa
         state.exists = true;
         if status.as_deref() == Some("ACTIVE") {
             state.has_active = true;
+            if state.active_id.is_none() {
+                state.active_id = Some(id);
+            }
         } else if status.as_deref() == Some("PAUSED") && state.paused_id.is_none() {
             state.paused_id = Some(id);
         }
@@ -721,6 +783,53 @@ fn resume_existing(
     tx.execute(&sql, rusqlite::params_from_iter(params))
         .map(|_| ())
         .map_err(|error| format!("自动化任务复用失败：{error}"))
+}
+
+/// 覆盖目标账号已有的同名启用任务：按 [`COPY_COLUMNS`] 写入来源配置，保留目标行 id、归属与
+/// 创建时间，状态仍为 ACTIVE（`next_run_at` / `last_run_at` 清空，由重启后的客户端重新调度）。
+fn overwrite_existing(
+    tx: &rusqlite::Transaction<'_>,
+    source_row: &[(String, rusqlite::types::Value)],
+    target_columns: &[String],
+    target_id: &str,
+    target_uid: &str,
+    now: i64,
+) -> Result<(), String> {
+    let mut sets: Vec<String> = Vec::new();
+    let mut vals: Vec<rusqlite::types::Value> = Vec::new();
+    for column in target_columns {
+        if RESET_COLUMNS.contains(&column.as_str()) || !COPY_COLUMNS.contains(&column.as_str()) {
+            continue;
+        }
+        let Some((_, value)) = source_row.iter().find(|(name, _)| name == column) else {
+            continue;
+        };
+        sets.push(format!("{column} = ?"));
+        vals.push(value.clone());
+    }
+    for (column, value) in [
+        ("status", rusqlite::types::Value::Text("ACTIVE".to_string())),
+        ("next_run_at", rusqlite::types::Value::Null),
+        ("last_run_at", rusqlite::types::Value::Null),
+        ("updated_at", rusqlite::types::Value::Integer(now)),
+    ] {
+        if target_columns.iter().any(|name| name == column) {
+            sets.push(format!("{column} = ?"));
+            vals.push(value);
+        }
+    }
+    let sql = format!(
+        "UPDATE automations SET {} WHERE id = ? AND owner_user_id = ?",
+        sets.join(", ")
+    );
+    let mut params: Vec<&rusqlite::types::Value> = vals.iter().collect();
+    let id_value = rusqlite::types::Value::Text(target_id.to_string());
+    let uid_value = rusqlite::types::Value::Text(target_uid.to_string());
+    params.push(&id_value);
+    params.push(&uid_value);
+    tx.execute(&sql, rusqlite::params_from_iter(params))
+        .map(|_| ())
+        .map_err(|error| format!("自动化任务覆盖失败：{error}"))
 }
 
 fn column_names(conn: &Connection, table: &str) -> Vec<String> {
@@ -1061,6 +1170,106 @@ mod tests {
         assert!(reasons.iter().any(|r| r.contains("同名")));
         assert!(reasons.iter().any(|r| r.contains("项目空间")));
         assert_eq!(env.status_of("a3"), "ACTIVE", "跳过项不得暂停源任务");
+    }
+
+    /// #115：默认不勾选保持「跳过同名启用任务」；显式勾选后才覆盖目标那条启用行
+    /// （保留目标 id/归属/创建时间，清空调度时间，源任务照旧暂停），并输出 updated 回执。
+    #[test]
+    fn overwrite_enabled_same_name_requires_opt_in_and_preserves_target_identity() {
+        let env = Env::new("overwrite");
+        env.add("a1", "uid-a", "每日新闻", "ACTIVE");
+        env.add("b1", "uid-b", "每日新闻", "ACTIVE");
+        {
+            let conn = Connection::open(env.db()).unwrap();
+            conn.execute(
+                "UPDATE automations SET prompt = '新配置', rrule = 'FREQ=DAILY;BYHOUR=10', updated_at = 10 WHERE id = 'a1'",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE automations SET prompt = '旧配置', rrule = 'FREQ=DAILY;BYHOUR=8', created_at = 111, \
+                 last_run_at = 999, next_run_at = 888, updated_at = 1 WHERE id = 'b1'",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 默认（不勾选）：与旧行为一致 —— 跳过同名启用任务，不产生 updated 键、目标不被改写。
+        let report = sync_at(&env.root, &env.db(), "uid-a", "uid-b");
+        assert_eq!(report["ok"], true, "{report}");
+        assert!(report.get("updated").is_none(), "{report}");
+        assert_eq!(env.status_of("a1"), "ACTIVE", "跳过时源任务不得暂停");
+        {
+            let conn = Connection::open(env.db()).unwrap();
+            let (prompt, rrule): (String, String) = conn
+                .query_row(
+                    "SELECT prompt, rrule FROM automations WHERE id = 'b1'",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(prompt, "旧配置");
+            assert_eq!(rrule, "FREQ=DAILY;BYHOUR=8");
+        }
+
+        // 显式勾选覆盖：更新目标 b1 的配置，保留 id/归属/创建时间，清空 next/last run；源任务暂停。
+        let report = sync_at_with(&env.root, &env.db(), "uid-a", "uid-b", None, true);
+        assert_eq!(report["ok"], true, "{report}");
+        let updated = report["updated"].as_array().unwrap();
+        assert_eq!(updated.len(), 1, "{report}");
+        assert_eq!(updated[0]["id"], "b1");
+        assert_eq!(updated[0]["name"], "每日新闻");
+        assert!(report["copied"].as_array().unwrap().is_empty(), "{report}");
+        assert_eq!(report["paused"].as_array().unwrap().len(), 1, "{report}");
+        assert_eq!(report["paused"][0]["id"], "a1");
+        assert_eq!(env.status_of("a1"), "PAUSED");
+
+        let conn = Connection::open(env.db()).unwrap();
+        let (owner, prompt, rrule, status, created, next, last, schema): (
+            String,
+            String,
+            String,
+            String,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT owner_user_id, prompt, rrule, status, created_at, next_run_at, last_run_at, \
+                 schedule_type FROM automations WHERE id = 'b1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(owner, "uid-b");
+        assert_eq!(prompt, "新配置");
+        assert_eq!(rrule, "FREQ=DAILY;BYHOUR=10");
+        assert_eq!(status, "ACTIVE");
+        assert_eq!(created, 111, "目标任务 ID 与创建时间必须保留");
+        assert_eq!(next, None);
+        assert_eq!(last, None);
+        assert_eq!(schema, "recurring");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM automations WHERE owner_user_id = 'uid-b' AND name = '每日新闻'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "覆盖不得新增第二行同名任务");
+        assert!(Path::new(report["backup"].as_str().unwrap()).is_file());
     }
 
     /// 缺 automations 表 → 明确报「不支持」，不写库、不抛错。

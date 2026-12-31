@@ -124,6 +124,7 @@
 //! 做的定时探测，不是 401 触发的踢刷；把它一起掐掉会让账号失去唯一的自愈路径。
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
@@ -1078,7 +1079,7 @@ fn refresh_failure_reason(failure: RefreshFailure, resp: &Value) -> String {
 /// 不加 `cfg(test)` 会得到一条 `dead_code` 警告 —— 只在 `cargo build` 可见，
 /// `cargo check --all-targets` 因为编译了测试模块而看不到它。
 #[cfg(test)]
-const RELOGIN_FIELDS: [&str; 6] = crate::modules::account::RELOGIN_STATE_FIELDS;
+const RELOGIN_FIELDS: [&str; 7] = crate::modules::account::RELOGIN_STATE_FIELDS;
 
 /// 暂时失败的诊断字段（不属于标记，清标记时一并清掉）。
 const TEMPORARY_FIELDS: [&str; 2] = ["refresh_failed_at", "refresh_failed_reason"];
@@ -2699,7 +2700,7 @@ async fn refresh_account_token_collect_audit(
 ) -> (Value, RefreshRequestAudit) {
     let started = Instant::now();
     let mut audit = RefreshRequestAudit::default();
-    let fresh = refresh_account_token_inner(account, trigger, &mut audit).await;
+    let mut fresh = refresh_account_token_inner(account, trigger, &mut audit).await;
     if let Some(outcome) = audit.outcome.or_else(|| match refresh_outcome(&fresh) {
         Some(REFRESH_OUTCOME_SKIPPED_CREDENTIAL_LOCK) => Some(RefreshAuditOutcome::SkippedLock),
         Some(REFRESH_OUTCOME_SKIPPED_ENCRYPTED | REFRESH_OUTCOME_KEPT_PLAINTEXT) => {
@@ -2720,6 +2721,16 @@ async fn refresh_account_token_collect_audit(
             },
         );
     }
+    // 5.14.2：只有刷新本身已被 401/403 判为吊销后，才追加一次只读 `sessions/status` 探测，
+    // 命中 `session_revoked` 时把账号的失效原因细分开；任何失败/超时均不改原有结论。
+    if audit.probe_session_status
+        && has_confirmed_revocation(&fresh)
+        && probe_session_revoked(&fresh).await == SessionProbeOutcome::Revoked
+    {
+        if let Some(updated) = upgrade_session_revoked(&fresh) {
+            fresh = updated;
+        }
+    }
     (fresh, audit)
 }
 
@@ -2730,6 +2741,285 @@ struct RefreshRequestAudit {
     http_status: Option<u16>,
     previous_rt_jti: Option<String>,
     new_rt_jti: Option<String>,
+    /// 本次刷新已被 401/403 拒绝并按吊销处理 → 可追加 `session_revoked` 细归因探测。
+    probe_session_status: bool,
+}
+
+// ---------------------------------------------------------------------------
+// 5.14.2：续期 401/403 被拒后的 session_revoked 细归因
+// ---------------------------------------------------------------------------
+//
+// 对齐官方 `SessionRevokedGate` 的只读探测：只在**已经** 401/403 失败并写入「需重新登录」后，
+// 用当前（已过期的）access token 发一次 `GET /auth/sessions/status`（3s 超时、不刷新、不重试）。
+// 只有 `HTTP 200` + 数字 `code != 0` + `reason == "session_revoked"` 才给账号追加一个可选字段
+// `needs_relogin_kind = "session_revoked"`；其余响应 / 异常 / 超时全部保持现状（无新字段、无新请求日志）。
+// 成功路径、保活/签到/切号判定（只读 `has_confirmed_revocation`）均不受影响。
+
+const SESSION_STATUS_PATH: &str = "/auth/sessions/status";
+const SESSION_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+const SESSION_PROBE_MEMO_TTL: Duration = Duration::from_secs(30);
+const SESSION_PROBE_KILL_SWITCH_ENV: &str = "WB_SHIFT_SESSION_STATUS_PROBE";
+const NEEDS_RELOGIN_KIND_FIELD: &str = "needs_relogin_kind";
+const SESSION_REVOKED_KIND: &str = "session_revoked";
+const SESSION_REVOKED_SUFFIX: &str = "（服务端确认会话已被移除）";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionProbeOutcome {
+    Revoked,
+    NotRevoked,
+    Inconclusive,
+}
+
+#[derive(Clone)]
+struct SessionProbeMemo {
+    at: Instant,
+    outcome: SessionProbeOutcome,
+    token_fp: String,
+}
+
+fn session_probe_memo() -> &'static Mutex<HashMap<String, SessionProbeMemo>> {
+    static MEMO: OnceLock<Mutex<HashMap<String, SessionProbeMemo>>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 单测注入：避免 `sessions/status` 探测打到真实网关；与 `REFRESH_URL_OVERRIDE` 分离。
+#[cfg(test)]
+static SESSION_STATUS_URL_OVERRIDE: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) struct SessionStatusUrlOverrideForTest;
+
+#[cfg(test)]
+impl SessionStatusUrlOverrideForTest {
+    pub(crate) fn set(account_id: &str, url: String) -> Self {
+        *crate::modules::locks::recover(&SESSION_STATUS_URL_OVERRIDE) =
+            Some((account_id.to_string(), url));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for SessionStatusUrlOverrideForTest {
+    fn drop(&mut self) {
+        crate::modules::locks::recover(&SESSION_STATUS_URL_OVERRIDE).take();
+    }
+}
+
+#[cfg(test)]
+fn test_session_status_url_override(account: &Value) -> Option<String> {
+    let guard = crate::modules::locks::recover(&SESSION_STATUS_URL_OVERRIDE);
+    let (key, url) = guard.as_ref()?;
+    let matched = key == "*"
+        || ["id", "uid"].iter().any(|field| {
+            account
+                .get(*field)
+                .and_then(Value::as_str)
+                .is_some_and(|value| value == key)
+        });
+    matched.then(|| url.clone())
+}
+
+fn session_status_url(account: &Value) -> String {
+    #[cfg(test)]
+    if let Some(url) = test_session_status_url_override(account) {
+        return url;
+    }
+    let variant = crate::modules::account::variant_of(account);
+    format!(
+        "{}{}{}",
+        variant.api_endpoint(),
+        variant.api_prefix(),
+        SESSION_STATUS_PATH
+    )
+}
+
+/// 当前（已过期但仍可读的）明文 access token 的摘要；信封 / 临时副本 / 缺失一律 None（不探测）。
+fn session_probe_token_fp(account: &Value) -> Option<String> {
+    if is_at_rest_temp(account) || has_envelope_credential(account) {
+        return None;
+    }
+    let token = account
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())?;
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+fn session_status_headers(account: &Value, token: &str) -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    headers.insert(
+        "Authorization".to_string(),
+        format!("Bearer {}", token.trim()),
+    );
+    headers.insert("Accept".to_string(), "application/json".to_string());
+    if let Some(domain) = account
+        .get("domain")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|domain| !domain.is_empty())
+    {
+        headers.insert("X-Domain".to_string(), domain.to_string());
+    }
+    headers
+}
+
+/// 与官方 `readRevokedResult` 对齐（但更保守：非 200 不当作「已定论不吊销」，只按不确定处理）。
+fn interpret_session_status(
+    transport_completed: bool,
+    status: Option<u16>,
+    body: &Value,
+) -> SessionProbeOutcome {
+    if !transport_completed || status != Some(200) {
+        return SessionProbeOutcome::Inconclusive;
+    }
+    let Some(code) = body.get("code").and_then(Value::as_i64) else {
+        return SessionProbeOutcome::NotRevoked;
+    };
+    if code != 0 && body.get("reason").and_then(Value::as_str) == Some(SESSION_REVOKED_KIND) {
+        SessionProbeOutcome::Revoked
+    } else {
+        SessionProbeOutcome::NotRevoked
+    }
+}
+
+fn cached_session_probe(identity: &str, token_fp: &str) -> Option<SessionProbeOutcome> {
+    let guard = crate::modules::locks::recover(session_probe_memo());
+    let memo = guard.get(identity)?;
+    (memo.token_fp == token_fp && memo.at.elapsed() < SESSION_PROBE_MEMO_TTL)
+        .then_some(memo.outcome)
+}
+
+fn record_session_probe(identity: &str, token_fp: &str, outcome: SessionProbeOutcome) {
+    let mut guard = crate::modules::locks::recover(session_probe_memo());
+    guard.insert(
+        identity.to_string(),
+        SessionProbeMemo {
+            at: Instant::now(),
+            outcome,
+            token_fp: token_fp.to_string(),
+        },
+    );
+}
+
+async fn probe_session_revoked(account: &Value) -> SessionProbeOutcome {
+    if std::env::var(SESSION_PROBE_KILL_SWITCH_ENV).is_ok_and(|value| value == "0") {
+        return SessionProbeOutcome::Inconclusive;
+    }
+    // 单测里凡是用本地 stub 替换了刷新 URL 的账号，若没显式提供 status 覆盖地址就跳过探测，
+    // 避免测试打到真实网关（生产不编译这段）。
+    #[cfg(test)]
+    if test_session_status_url_override(account).is_none() && test_url_override(account).is_some() {
+        return SessionProbeOutcome::Inconclusive;
+    }
+    let Some(token_fp) = session_probe_token_fp(account) else {
+        return SessionProbeOutcome::Inconclusive;
+    };
+    let Some(identity) = account_identity(account) else {
+        return SessionProbeOutcome::Inconclusive;
+    };
+    if let Some(outcome) = cached_session_probe(&identity, &token_fp) {
+        return outcome;
+    }
+    // 同账号单飞（复用刷新账号锁；此时刷新内层已释放 credentials.lock / 账号锁）。
+    let lock = account_refresh_mutex(&identity).await;
+    let _guard = lock.lock_owned().await;
+    if let Some(outcome) = cached_session_probe(&identity, &token_fp) {
+        return outcome;
+    }
+    let Some(token) = account
+        .get("access_token")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(str::to_string)
+    else {
+        return SessionProbeOutcome::Inconclusive;
+    };
+    let headers = session_status_headers(account, &token);
+    let url = session_status_url(account);
+    let outcome = match tokio::time::timeout(
+        SESSION_STATUS_TIMEOUT,
+        crate::modules::config::http_request_with_status_classified(
+            &url,
+            "GET",
+            None,
+            Some(&headers),
+        ),
+    )
+    .await
+    {
+        Ok(response) => interpret_session_status(
+            matches!(
+                response.transport,
+                crate::modules::config::HttpTransportState::Completed
+            ),
+            response.status,
+            &response.body,
+        ),
+        Err(_) => SessionProbeOutcome::Inconclusive,
+    };
+    record_session_probe(&identity, &token_fp, outcome);
+    outcome
+}
+
+/// 纯内存写入细分标记（保留原有吊销前缀，只追加后缀）；已带标记则返回 false。
+fn mark_session_revoked_kind(account: &mut Value) -> bool {
+    if account
+        .get(NEEDS_RELOGIN_KIND_FIELD)
+        .and_then(Value::as_str)
+        == Some(SESSION_REVOKED_KIND)
+    {
+        return false;
+    }
+    account[NEEDS_RELOGIN_KIND_FIELD] = json!(SESSION_REVOKED_KIND);
+    if let Some(reason) = account
+        .get("needs_relogin_reason")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        if !reason.is_empty() && !reason.contains(SESSION_REVOKED_SUFFIX) {
+            account["needs_relogin_reason"] = json!(format!("{reason}{SESSION_REVOKED_SUFFIX}"));
+        }
+    }
+    true
+}
+
+/// 把一次已落盘的 401/403 吊销结果升级为 `session_revoked` 细分；期间有人重登/刷新/改号则放弃。
+fn upgrade_session_revoked(fresh: &Value) -> Option<Value> {
+    if fresh.get("needs_relogin").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let reason = fresh.get("needs_relogin_reason").and_then(Value::as_str)?;
+    if !reason.starts_with(REVOKED_REASON_PREFIX) {
+        return None;
+    }
+    if fresh.get(NEEDS_RELOGIN_KIND_FIELD).and_then(Value::as_str) == Some(SESSION_REVOKED_KIND) {
+        return None;
+    }
+    let identity = account_identity(fresh)?;
+    let stored = crate::modules::account::find_account(&identity)?;
+    if stored.get("needs_relogin").and_then(Value::as_bool) != Some(true)
+        || stored.get("needs_relogin_checked_at") != fresh.get("needs_relogin_checked_at")
+        || stored.get("access_token").and_then(Value::as_str)
+            != fresh.get("access_token").and_then(Value::as_str)
+    {
+        return None;
+    }
+    let mut to_store = stored;
+    if !mark_session_revoked_kind(&mut to_store) {
+        return None;
+    }
+    if let Err(error) = crate::modules::account::upsert_account(&to_store) {
+        eprintln!("[refresh] session_revoked 归因写入失败（仅影响文案细分）：{error}");
+        return None;
+    }
+    let mut updated = fresh.clone();
+    mark_session_revoked_kind(&mut updated);
+    eprintln!("[refresh] 续期被拒后确认 session_revoked，已更新失效原因");
+    Some(updated)
 }
 
 async fn refresh_account_token_inner(
@@ -3157,6 +3447,9 @@ async fn refresh_account_token_inner(
 
     let recovered = apply_refresh_response(&mut account, &resp);
     let revoked = !recovered && classify_refresh_failure(&resp).marks_relogin();
+    if revoked && matches!(rejection_status(audit.http_status, &resp), Some(401 | 403)) {
+        audit.probe_session_status = true;
+    }
     if recovered {
         audit.outcome = Some(RefreshAuditOutcome::Refreshed);
         audit.new_rt_jti = account
@@ -9674,5 +9967,166 @@ mod relogin_sweep_selection_tests {
             .collect();
         let targets = relogin_verify_targets(&accounts, now, 2);
         assert_eq!(targets, vec!["acc-0".to_string(), "acc-1".to_string()]);
+    }
+}
+
+#[cfg(test)]
+mod session_probe_tests {
+    use super::*;
+
+    #[test]
+    fn interpret_session_status_follows_official_rules() {
+        let revoked = json!({"code": 1, "reason": "session_revoked"});
+        assert_eq!(
+            interpret_session_status(true, Some(200), &revoked),
+            SessionProbeOutcome::Revoked
+        );
+        // 必须 code != 0 且 reason == "session_revoked"；code 必须是数字。
+        assert_eq!(
+            interpret_session_status(
+                true,
+                Some(200),
+                &json!({"code": 0, "reason": "session_revoked"})
+            ),
+            SessionProbeOutcome::NotRevoked
+        );
+        assert_eq!(
+            interpret_session_status(
+                true,
+                Some(200),
+                &json!({"code": "1", "reason": "session_revoked"})
+            ),
+            SessionProbeOutcome::NotRevoked
+        );
+        assert_eq!(
+            interpret_session_status(true, Some(200), &json!({"code": 1, "reason": "other"})),
+            SessionProbeOutcome::NotRevoked
+        );
+        // 非 200 / 传输失败 / 超时一律不确定，不改动原有结论。
+        for status in [None, Some(401), Some(403), Some(500)] {
+            assert_eq!(
+                interpret_session_status(true, status, &revoked),
+                SessionProbeOutcome::Inconclusive
+            );
+        }
+        assert_eq!(
+            interpret_session_status(false, Some(200), &revoked),
+            SessionProbeOutcome::Inconclusive
+        );
+    }
+
+    #[test]
+    fn mark_session_revoked_kind_appends_suffix_once_and_is_deterministic() {
+        let mut account = json!({
+            "id": "acc-1",
+            "needs_relogin": true,
+            "needs_relogin_reason": format!("{REVOKED_REASON_PREFIX}401）：Unauthorized"),
+        });
+        assert!(mark_session_revoked_kind(&mut account));
+        assert_eq!(
+            account.get("needs_relogin_kind").and_then(Value::as_str),
+            Some("session_revoked")
+        );
+        let reason = account
+            .get("needs_relogin_reason")
+            .and_then(Value::as_str)
+            .unwrap();
+        assert!(reason.starts_with(REVOKED_REASON_PREFIX));
+        assert!(reason.ends_with(SESSION_REVOKED_SUFFIX));
+        assert!(has_confirmed_revocation(&account));
+        // 幂等：再次调用不再追加后缀。
+        assert!(!mark_session_revoked_kind(&mut account));
+        assert_eq!(
+            account
+                .get("needs_relogin_reason")
+                .and_then(Value::as_str)
+                .unwrap()
+                .matches(SESSION_REVOKED_SUFFIX)
+                .count(),
+            1
+        );
+
+        let meta = crate::modules::account::account_meta(&account);
+        assert_eq!(
+            meta.get("needsRelogin").and_then(Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            meta.get("needsReloginKind").and_then(Value::as_str),
+            Some("session_revoked")
+        );
+        // 普通吊销（无 kind）不下发该键，旧文案/旧行为不变。
+        let plain = json!({
+            "id": "acc-2",
+            "needs_relogin": true,
+            "needs_relogin_reason": format!("{REVOKED_REASON_PREFIX}401）：Unauthorized"),
+        });
+        let plain_meta = crate::modules::account::account_meta(&plain);
+        assert!(!plain_meta
+            .as_object()
+            .unwrap()
+            .contains_key("needsReloginKind"));
+
+        // 重登/成功续期清除标记时，kind 一并被清（不会残留在账号库）。
+        let mut cleared = account.clone();
+        crate::modules::account::clear_relogin_state(&mut cleared);
+        assert!(cleared.get("needs_relogin_kind").is_none_or(Value::is_null));
+    }
+
+    #[tokio::test]
+    async fn probe_reads_session_revoked_without_touching_refresh_token() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+            let body = r#"{"code":1,"reason":"session_revoked"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        });
+        let account = json!({
+            "id": "probe-test-account",
+            "uid": "probe-uid",
+            "variant": "cn",
+            "access_token": "AT-PROBE",
+            "refresh_token": "RT-PROBE",
+            "domain": "www.codebuddy.cn",
+        });
+        let _override = SessionStatusUrlOverrideForTest::set(
+            "probe-test-account",
+            format!("http://{addr}/v2/plugin/auth/sessions/status"),
+        );
+
+        let outcome = probe_session_revoked(&account).await;
+        assert_eq!(outcome, SessionProbeOutcome::Revoked);
+        let request = rx.await.unwrap();
+        let lower = request.to_lowercase();
+        assert!(
+            request.starts_with("GET /v2/plugin/auth/sessions/status "),
+            "{request}"
+        );
+        assert!(
+            lower.contains("authorization: bearer at-probe"),
+            "{request}"
+        );
+        assert!(lower.contains("x-domain: www.codebuddy.cn"), "{request}");
+        assert!(
+            !request.contains("RT-PROBE"),
+            "探测绝不能携带 refresh token"
+        );
+        // 30s 内同 token 复用缓存：不再发起第二次请求。
+        assert_eq!(
+            probe_session_revoked(&account).await,
+            SessionProbeOutcome::Revoked
+        );
+        handle.await.unwrap();
     }
 }

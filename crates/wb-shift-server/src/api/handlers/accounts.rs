@@ -341,6 +341,7 @@ pub(crate) async fn api_switch(
             request.archive_claimed,
             request.confirm_large_sessions,
             request.automation_task_ids.as_deref(),
+            request.automation_overwrite_enabled.unwrap_or(false),
         )
     })
     .await;

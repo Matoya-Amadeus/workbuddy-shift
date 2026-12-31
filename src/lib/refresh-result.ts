@@ -96,6 +96,13 @@ export function refreshResultToast(
   const name = displayNameOf(account);
 
   if (meta.needsReloginConfirmed === true) {
+    if (meta.needsReloginKind === "session_revoked") {
+      return {
+        level: "error",
+        title: "需重新登录（会话已被移除）",
+        description: `${name}：服务端已确认该账号的登录会话被移除（已在其他端退出或被移出登录设备），本工具已停止自动续期与重试。请在该账号卡片菜单里选「重新登录」。`,
+      };
+    }
     return {
       level: "error",
       title: "需重新登录（已确认吊销）",

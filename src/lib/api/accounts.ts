@@ -187,6 +187,11 @@ export function switchAccount(args: {
    * 空数组 = 本次不同步任何定时任务。
    */
   automationTaskIds?: string[];
+  /**
+   * #115：是否同时更新目标账号的同名启用定时任务（缺省/不传 = 旧行为：跳过）。
+   * 仅在用户本次弹窗勾选时传 `true`。
+   */
+  automationOverwriteEnabled?: boolean;
 }): Promise<SwitchResult> {
   return call("switch_account", args as unknown as Record<string, unknown>);
 }

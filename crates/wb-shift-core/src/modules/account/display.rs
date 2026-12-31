@@ -113,6 +113,11 @@ pub fn account_meta(acc: &Value) -> Value {
         // 注意：`credentialSource`（R6-01）**刻意不下发**——它只在账号库内部决定刷新策略，
         // 暴露出去等于新增契约面（见 R6-01「明确不做」）。
     });
+    // 5.14.2：续期被拒后经 `/auth/sessions/status` 确认服务端 `session_revoked` 时下发细分标记；
+    // 缺省 = 旧行为（前端继续显示「已确认吊销」）。
+    if get_str(acc, "needs_relogin_kind").as_deref() == Some("session_revoked") {
+        meta["needsReloginKind"] = Value::String("session_revoked".to_string());
+    }
     // 续期暂时失败 / 落盘失败的原因（R13 T1.4）：账号库里的 `refresh_failed_reason` 是
     // 「暂时失败」通道的既有字段（见 `refresh::mark_temporary_failure`），此前只有诊断包与
     // 「刷新令牌」的跳过分支能看到它。这里**原样转成 camelCase 键**下发，不做任何改写：

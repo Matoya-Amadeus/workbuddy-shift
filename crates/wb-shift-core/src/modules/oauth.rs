@@ -119,7 +119,9 @@ fn validate_relogin_target(
 async fn begin_login(variant: WbVariant, relogin_target: Option<String>) -> Result<Value, String> {
     let login_id = format!("wb_{}", uuid::Uuid::new_v4().simple());
     let url = oauth_state_url(variant);
-    let resp = http_request(&url, "POST", Some(json!({})), None).await;
+    // 5.14.x 设备会话上报：本机已有合法 device-id 时才带官方设备头；读不到时保持 None（与旧行为一致）。
+    let state_headers = crate::modules::oauth_device::state_headers(variant);
+    let resp = http_request(&url, "POST", Some(json!({})), state_headers.as_ref()).await;
     let data = resp.get("data").cloned().unwrap_or_else(|| json!({}));
     let state = data
         .get("state")
@@ -263,6 +265,10 @@ pub async fn oauth_poll(login_id: &str) -> Value {
         .get("uid")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let enterprise_id = acc_data
+        .get("enterpriseId")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
     let nickname = acc_data
         .get("nickname")
         .and_then(|v| v.as_str())
@@ -353,6 +359,17 @@ pub async fn oauth_poll(login_id: &str) -> Value {
             info.done = true;
             info.result = Some(result.clone());
         }
+    }
+
+    // 登录确实成功后才异步上报设备会话（失败静默、不阻塞、不改变上面的成功结果）。
+    if let Some(report_uid) = uid.clone() {
+        crate::modules::oauth_device::spawn_session_report(
+            variant,
+            access_token.clone(),
+            domain.to_string(),
+            report_uid,
+            enterprise_id,
+        );
     }
 
     json!({"done": true, "result": result})

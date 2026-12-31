@@ -183,6 +183,7 @@
             "needs_relogin_fail_count" => json!(7),
             "needs_relogin_last_result" => json!("revoked"),
             "needs_relogin_checked_at" => json!(1_763_700_000_000_i64),
+            "needs_relogin_kind" => json!("session_revoked"),
             other => panic!(
                 "LOCAL_ACCOUNT_FIELDS 新增了 `{other}`，请在导入侧不变量测试里补样例值，\
                  并确认旧备份导入不会覆盖它"

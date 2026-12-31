@@ -76,6 +76,8 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
   const [automationTasks, setAutomationTasks] = useState<AutomationTasksSummary | null>(null);
   /** 勾选要同步的定时任务（ISS-05）：启用任务默认勾选，已暂停默认不勾；空集合 = 本次不同步任何任务。 */
   const [automationSelected, setAutomationSelected] = useState<Set<string>>(new Set());
+  /** #115：同时更新目标账号的同名启用任务（默认关闭、每次打开重置，不落盘）。 */
+  const [automationOverwriteSameName, setAutomationOverwriteSameName] = useState(false);
   const [progress, setProgress] = useSwitchAccountProgress();
   /** 会话同步：勾选结果（默认值来自后端 defaultChecked）与预览组（结果反馈回显用）。 */
   const [syncSelections, setSyncSelections] = useState<SessionSyncSelection[]>([]);
@@ -159,6 +161,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     setCurrentUid(null);
     setAutomationTasks(null);
     setAutomationSelected(new Set());
+    setAutomationOverwriteSameName(false);
     setSyncSelections([]);
     setSyncGroups([]);
     setLinksMeta(null);
@@ -189,6 +192,7 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
     if (!open || !currentUid) {
       setAutomationTasks(null);
       setAutomationSelected(new Set());
+      setAutomationOverwriteSameName(false);
       return;
     }
     let cancelled = false;
@@ -239,6 +243,11 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
       // 勾选的定时任务（ISS-05）：开启同步且后端返回了任务清单时始终传（空数组也传）。
       automationTaskIds:
         automationTasks?.enabled && automationTasks.tasks ? [...automationSelected] : undefined,
+      // 仅当用户勾选「同时更新同名启用任务」时传 true；未勾选不传，后端保持旧行为。
+      automationOverwriteEnabled:
+        automationTasks?.enabled && automationTasks.tasks && automationOverwriteSameName
+          ? true
+          : undefined,
     });
     const items = [...needsConfirmOf(res.sessionCopy), ...needsConfirmOf(res.sessionSync)];
     // 有待确认项：拦下并备好「带 confirm=true 重试」的闭包，等用户在确认框决定。
@@ -464,6 +473,21 @@ export function SwitchAccountDialog({ open, onOpenChange, account, onDone }: Pro
                     <div className="text-xs text-muted-foreground">
                       取消勾选的任务本次不处理；暂停任务也可勾选
                     </div>
+                    <label className="mt-2 flex cursor-pointer items-start gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5"
+                        checked={automationOverwriteSameName}
+                        disabled={busy}
+                        onChange={(event) => setAutomationOverwriteSameName(event.target.checked)}
+                      />
+                      <span className="min-w-0 break-all">
+                        同时更新目标账号的同名启用任务
+                        <span className="mt-0.5 block text-xs text-muted-foreground">
+                          默认不勾选：目标已有的同名启用任务会被跳过。勾选后用来源账号的配置覆盖目标里同名的启用任务（保留其任务 ID 与创建时间）；同步前会自动备份数据库。
+                        </span>
+                      </span>
+                    </label>
                   </div>
                 )}
               </AlertDescription>

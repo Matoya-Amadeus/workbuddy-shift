@@ -76,13 +76,14 @@ const OFFICIAL_DISPLAY_FIELDS: [&str; 4] = ["nickname", "email", "enterpriseName
 /// - `needs_relogin_checked_at`：复核冷却起点。`refresh::clear_relogin_marker` 不清它
 ///   （标记没了就没人读冷却），但这里一并清掉：重登是比「续期成功」更强的事件，
 ///   留一个孤立的复核时间戳只会在下次失败时让退避阶梯莫名其妙地跳一档。
-const CLEARED_FIELDS: [&str; 8] = [
+const CLEARED_FIELDS: [&str; 9] = [
     "needs_relogin",
     "needs_relogin_reason",
     "needs_relogin_since",
     "needs_relogin_fail_count",
     "needs_relogin_last_result",
     "needs_relogin_checked_at",
+    "needs_relogin_kind",
     "refresh_failed_at",
     "refresh_failed_reason",
 ];

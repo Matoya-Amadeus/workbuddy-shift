@@ -83,7 +83,7 @@ pub fn has_unexpired_plain_token(acc: &Value) -> bool {
 ///
 /// 两条由 `refresh::tests` 的 `marker_state_survives_recollect` /
 /// `clear_marker_is_not_resurrected_by_inheritance` 成对守住，改任一侧前先读它们。
-pub const LOCAL_ACCOUNT_FIELDS: [&str; 12] = [
+pub const LOCAL_ACCOUNT_FIELDS: [&str; 13] = [
     "note",
     "displayField",
     "mark",
@@ -101,6 +101,9 @@ pub const LOCAL_ACCOUNT_FIELDS: [&str; 12] = [
     "needs_relogin_fail_count",
     "needs_relogin_last_result",
     "needs_relogin_checked_at",
+    // 5.14.2 适配：续期 401/403 后探测到服务端 `session_revoked` 时的细分标记
+    // （可选；缺省=旧行为）。
+    "needs_relogin_kind",
 ];
 
 /// 「需重新登录」标记的**全部**字段（六个），是 [`LOCAL_ACCOUNT_FIELDS`] 的子集。
@@ -112,13 +115,14 @@ pub const LOCAL_ACCOUNT_FIELDS: [&str; 12] = [
 ///
 /// `needs_relogin_checked_at` 也在这里：它虽然不是「标记」本身（读侧只在标记为真时看它），
 /// 但它同样会随官方重采被整条删掉，而它决定了复核退避阶梯的起点。
-pub const RELOGIN_STATE_FIELDS: [&str; 6] = [
+pub const RELOGIN_STATE_FIELDS: [&str; 7] = [
     "needs_relogin",
     "needs_relogin_reason",
     "needs_relogin_since",
     "needs_relogin_fail_count",
     "needs_relogin_last_result",
     "needs_relogin_checked_at",
+    "needs_relogin_kind",
 ];
 
 /// 把 `existing` 里的本地字段补进 `incoming`：`incoming` 已有的键保持原样（以新数据为准）。
@@ -226,6 +230,15 @@ fn has_plain_refresh_token(account: &Value) -> bool {
 ///    `skip_encrypted_credential` 惰性清掉），而 RT 被重新导入 / 从 live 采纳补回来之后
 ///    必须立刻恢复自动续期，否则账号会被永久停在「已确认吊销」。
 pub fn is_deterministic_relogin(account: &Value) -> bool {
+    // 5.14.2：续期 401/403 后经 `/auth/sessions/status` 确认 `session_revoked` 的账号，
+    // 与吊销前缀一样属于确定性结论（服务端已移除该会话）。
+    if account
+        .get("needs_relogin_kind")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind == "session_revoked")
+    {
+        return true;
+    }
     let Some(reason) = account.get("needs_relogin_reason").and_then(Value::as_str) else {
         return false;
     };

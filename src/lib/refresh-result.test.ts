@@ -129,6 +129,21 @@ describe("refreshResultToast：失败与「没写成」", () => {
     expect(notice.description).toContain("重新登录");
   });
 
+  it("session_revoked 细分：标题说明会话已被移除，不改变其他已确认吊销文案", () => {
+    const notice = refreshResultToast(
+      account(),
+      account({
+        needsRelogin: true,
+        needsReloginConfirmed: true,
+        needsReloginKind: "session_revoked",
+        needsReloginReason: "续期被拒（code=401）：Unauthorized（服务端确认会话已被移除）",
+      }),
+    );
+    expect(notice.level).toBe("error");
+    expect(notice.title).toBe("需重新登录（会话已被移除）");
+    expect(notice.description).toContain("会话被移除");
+  });
+
   it("未确认的标记：失败 + 后端原因（改造前行为不变）", () => {
     const notice = refreshResultToast(
       account(),

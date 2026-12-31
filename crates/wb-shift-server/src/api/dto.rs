@@ -45,6 +45,9 @@ pub(crate) struct SwitchRequest {
     /// 空数组 = 本次不同步任何定时任务。
     #[serde(default)]
     pub(crate) automation_task_ids: Option<Vec<String>>,
+    /// #115：是否同时更新目标账号的同名启用定时任务（缺省 `None`/`false` = 旧行为：跳过）。
+    #[serde(default)]
+    pub(crate) automation_overwrite_enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,6 +77,7 @@ impl Default for SwitchRequest {
             // 缺省不确认：大文件必须先在确认框勾选继续，不能作为默认行为。
             confirm_large_sessions: false,
             automation_task_ids: None,
+            automation_overwrite_enabled: None,
         }
     }
 }

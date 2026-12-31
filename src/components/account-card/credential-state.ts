@@ -61,11 +61,29 @@ export const TOKEN_EXPIRED_LABEL = "Token 已过期";
  */
 export const RELOGIN_CONFIRMED_HINT = `服务端已判该账号的登录状态失效，本工具已停止自动续期与重试（不会再试一次）；只有重新登录能恢复。若客户端仍可正常使用，请${OAUTH_RELOGIN_RECOVERY}`;
 
-/** `reloginChipState` 的三种结论；`label` 由它唯一决定，便于单测逐个钉住。 */
-export type ReloginChipReason = "confirmed-revoked" | "unconfirmed" | "expired";
+/**
+ * 5.14.2：服务端明确确认该账号的登录会话已被移除（session_revoked）时的文案。
+ *
+ * 与「已确认吊销」同样不再自动重试，但把原因说清楚：通常是在官方「登录设备管理」里被
+ * 移除，或在其他端退出登录，而不是凭据无故失效。缺省该细分时保持旧文案不变。
+ */
+export const RELOGIN_SESSION_REVOKED_LABEL = "需重新登录（会话已被移除）";
+
+export const RELOGIN_SESSION_REVOKED_HINT = `服务端已确认该账号的登录会话被移除（已在其他端退出或被移出登录设备），本工具已停止自动续期与重试；只有重新登录能恢复。若客户端仍可正常使用，请${OAUTH_RELOGIN_RECOVERY}`;
+
+/** `reloginChipState` 的结论；`label` 由它唯一决定，便于单测逐个钉住。 */
+export type ReloginChipReason =
+  | "confirmed-revoked"
+  | "confirmed-session-revoked"
+  | "unconfirmed"
+  | "expired";
 
 export interface ReloginChipState {
-  label: typeof RELOGIN_CONFIRMED_LABEL | typeof RELOGIN_LABEL | typeof TOKEN_EXPIRED_LABEL;
+  label:
+    | typeof RELOGIN_CONFIRMED_LABEL
+    | typeof RELOGIN_SESSION_REVOKED_LABEL
+    | typeof RELOGIN_LABEL
+    | typeof TOKEN_EXPIRED_LABEL;
   hint: string;
   reason: ReloginChipReason;
 }
@@ -88,13 +106,20 @@ export function reloginChipState(
   now: number,
 ): ReloginChipState | null {
   if (account.needsRelogin) {
-    return account.needsReloginConfirmed === true
-      ? {
-          label: RELOGIN_CONFIRMED_LABEL,
-          hint: RELOGIN_CONFIRMED_HINT,
-          reason: "confirmed-revoked",
-        }
-      : { label: RELOGIN_LABEL, hint: RELOGIN_RECOVERY_HINT, reason: "unconfirmed" };
+    if (account.needsReloginConfirmed === true) {
+      return account.needsReloginKind === "session_revoked"
+        ? {
+            label: RELOGIN_SESSION_REVOKED_LABEL,
+            hint: RELOGIN_SESSION_REVOKED_HINT,
+            reason: "confirmed-session-revoked",
+          }
+        : {
+            label: RELOGIN_CONFIRMED_LABEL,
+            hint: RELOGIN_CONFIRMED_HINT,
+            reason: "confirmed-revoked",
+          };
+    }
+    return { label: RELOGIN_LABEL, hint: RELOGIN_RECOVERY_HINT, reason: "unconfirmed" };
   }
   if (typeof account.expiresAt === "number" && account.expiresAt < now) {
     return {

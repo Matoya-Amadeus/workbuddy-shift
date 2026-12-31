@@ -30,6 +30,7 @@ pub mod linux_keyring;
 pub mod locks;
 pub mod notifications;
 pub mod oauth;
+pub mod oauth_device;
 pub mod official_usage;
 pub mod process;
 pub mod rate_limit_events;

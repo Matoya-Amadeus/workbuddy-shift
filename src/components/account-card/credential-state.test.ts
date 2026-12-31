@@ -13,6 +13,7 @@ import {
   RELOGIN_CONFIRMED_LABEL,
   RELOGIN_LABEL,
   RELOGIN_RECOVERY_HINT,
+  RELOGIN_SESSION_REVOKED_LABEL,
   reloginChipState,
   TOKEN_EXPIRED_LABEL,
 } from "./credential-state";
@@ -183,6 +184,21 @@ describe("reloginChipState（Q24）", () => {
   it("needsReloginConfirmed 缺省（旧后端）不得升级成「已确认吊销」", () => {
     const state = reloginChipState(account({ needsRelogin: true }), NOW);
     expect(state?.reason).toBe("unconfirmed");
+  });
+
+  it("服务端确认 session_revoked：细分文案说明会话已被移除，旧确认吊销文案不变", () => {
+    const state = reloginChipState(
+      account({
+        needsRelogin: true,
+        needsReloginConfirmed: true,
+        needsReloginKind: "session_revoked",
+      }),
+      NOW,
+    );
+    expect(state?.label).toBe(RELOGIN_SESSION_REVOKED_LABEL);
+    expect(state?.reason).toBe("confirmed-session-revoked");
+    expect(state?.hint).toContain("会话被移除");
+    expect(state?.hint).toContain("重新登录");
   });
 
   it("Token 过期但还没被标失效：文案回到「Token 已过期」", () => {

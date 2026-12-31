@@ -123,6 +123,14 @@ export interface AccountMeta {
    */
   needsReloginConfirmed?: boolean;
   /**
+   * `needsReloginConfirmed` 为真时的细分原因（5.14.2 适配，可选）。
+   *
+   * 当前唯一取值 `session_revoked`：续期被 401/403 拒绝后，服务端
+   * `/auth/sessions/status` 明确返回该会话已被移除（例如在官方「登录设备管理」里被清理
+   * 或在其他端退出）。缺省/旧后端时继续显示「已确认吊销」的既有文案。
+   */
+  needsReloginKind?: string;
+  /**
    * 本次刷新「被跳过」的机器可读标记（issue #202 / Q7）；只有真的跳过时才出现。
    *
    * 当前唯一取值 `credential_lock_busy`：抢不到 `locks/credentials.lock` 时 core 直接放弃，
@@ -343,6 +351,8 @@ export interface AutomationSyncReport {
   ok: boolean;
   backup?: string;
   copied: { id: string; name: string; resumed?: boolean }[];
+  /** #115：仅在确认覆盖同名启用任务时出现。 */
+  updated?: { id: string; name: string }[];
   paused: { id: string; name: string }[];
   skipped: { name: string; reason: string }[];
   error?: string;

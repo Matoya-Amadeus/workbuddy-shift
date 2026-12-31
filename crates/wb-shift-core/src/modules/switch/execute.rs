@@ -147,6 +147,7 @@ pub fn switch_account(
         archive_claimed,
         confirm_large_sessions,
         None,
+        false,
     )
 }
 
@@ -154,10 +155,13 @@ pub fn switch_account(
 /// 与旧行为完全一致（同步全部启用任务）；`Some(ids)` 只同步勾选任务（可含暂停任务；
 /// 空数组 = 本次不同步任何定时任务，`automationSync` 不出现）。
 ///
+/// `automation_overwrite_enabled`（默认 `false`）：#115，用户勾选「同时更新同名启用任务」时
+/// 才覆盖目标账号已有的同名启用定时任务；`false` 时输出与旧行为逐字节一致。
+///
 /// # 为什么这里允许 `too_many_arguments`（AGENTS 第 9 节四项）
 ///
-/// 1. **理由**：9 个参数就是一次切换请求的全部显式输入；`switch_account` 是保留旧签名的
-///    薄包装（转调本函数 `None`），两个宿主（Tauri command 与 axum DTO）按字段逐项透传。
+/// 1. **理由**：10 个参数就是一次切换请求的全部显式输入；`switch_account` 是保留旧签名的
+///    薄包装（转调本函数 `None, false`），两个宿主（Tauri command 与 axum DTO）按字段逐项透传。
 /// 2. **影响**：仅限本 crate 内的调用点（两个宿主 + 本模块测试）；没有序列化/持久化字段，
 ///    加错参数是编译错误，不会静默漂移。
 /// 3. **后续计划**：参数继续增长时收成 `SwitchRequest` 结构体，两个宿主按字段填充。
@@ -173,6 +177,7 @@ pub fn switch_account_with_tasks(
     archive_claimed: Option<bool>,
     confirm_large_sessions: bool,
     automation_task_ids: Option<&[String]>,
+    automation_overwrite_enabled: bool,
 ) -> Result<Value, String> {
     // 切号会关/开客户端并改账号库：离开作用域时清掉会话列表短缓存（A5）。
     let _invalidate = crate::modules::session::ListCacheInvalidator::new();
@@ -428,11 +433,12 @@ pub fn switch_account_with_tasks(
             None
         } else {
             progress("正在同步自动化任务…");
-            Some(automation_sync::sync_selected(
+            Some(automation_sync::sync_selected_with(
                 &source_uid,
                 &target_uid,
                 variant,
                 automation_task_ids,
+                automation_overwrite_enabled,
             ))
         }
     } else {
