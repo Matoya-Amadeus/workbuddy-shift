@@ -423,12 +423,13 @@ mod tests {
             .args(["--get", "ComputerName"])
             .output()
             .expect("scutil 可用");
-        let expected = String::from_utf8(output.stdout)
-            .expect("UTF-8 ComputerName")
-            .trim()
-            .to_string();
-        assert!(!expected.is_empty());
-        assert_eq!(raw_device_name().as_deref(), Some(expected.as_str()));
-        assert_eq!(device_name(), encode_device_name(&expected));
+        let computer_name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if output.status.success() && !computer_name.is_empty() {
+            assert_eq!(raw_device_name().as_deref(), Some(computer_name.as_str()));
+            assert_eq!(device_name(), encode_device_name(&computer_name));
+        } else {
+            // 未设置 ComputerName 的 macOS runner（无图形会话）：按回退路径断言。
+            assert_eq!(raw_device_name(), raw_device_name_fallback());
+        }
     }
 }
