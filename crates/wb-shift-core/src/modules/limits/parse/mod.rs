@@ -62,6 +62,12 @@ const RESOLVED_MODEL_MARKER: &str = "resolved model=";
 /// 本机实测（2026-09-18 15:40:22）：那条「未知模型」实为 `hy4-preview-f`。
 const SDK_SEND_PROMPT_MARKER: &str = "method:sendPrompt";
 
+/// SDK 会话日志的回合终止行：`<RFC3339> runtime.applyStopReason {…}`。
+///
+/// 5.14.1+ 起额度耗尽的官方错误（`errorMessageMetaPreview`）只在这里留下；行首带
+/// `conversationId`，是 `(requestId/sessionId)` 身份段被截断时的兜底会话来源。
+const SDK_STOP_REASON_MARKER: &str = "runtime.applyStopReason";
+
 /// 回显行（工具输出 / 命令回显）的**外层载体**标记。
 ///
 /// - `SandboxShell`：外层 logger 标签（`[SandboxShell] …`）；
@@ -268,7 +274,7 @@ pub(super) fn scan_text_scoped(
         let Some(occurred_at) = line_timestamp(line, format) else {
             continue;
         };
-        let (session_id, model) = match format {
+        let (mut session_id, model) = match format {
             LogFormat::WorkBuddy | LogFormat::Agent => {
                 // 分类器兜底只认「紧随其后」的裸文案行：quota 行发生在分类器行之后
                 // 且在时间窗内才允许借道（上游实测 1ms；回显行相隔分钟级 ⇒ 出局）。
@@ -283,6 +289,17 @@ pub(super) fn scan_text_scoped(
                 ide_attribution(line, &conversation_models, auth_error_model.as_deref())
             }
         };
+        // SDK 会话日志的 `runtime.applyStopReason` 行自带 `conversationId`：`errorMessageMetaPreview`
+        // 有 286 字符截断上限，长错误可能把尾部的 `(requestId/sessionId)` 截掉，导致身份段解析失败；
+        // 此时用行首结构化字段兜底（只认 UUID 形态，不猜）。
+        if session_id.is_none()
+            && format == LogFormat::WorkBuddy
+            && line.contains(SDK_STOP_REASON_MARKER)
+        {
+            session_id = json_field(line, "conversationId")
+                .filter(|id| is_hex_id(id, 36))
+                .map(str::to_string);
+        }
         // WorkBuddy 两档位的限额行必须有事件身份（行尾 `(requestId/sessionId)` 或 `sessionId=`）：
         // 它们的会话日志会把任意文本原样回显进文件（诊断命令、工具输出），无身份的行只能落到
         // 分类器兜底上 —— 账号/模型都会错归（2026-09-18 glm 假 chip 实证）。宁可少显示。

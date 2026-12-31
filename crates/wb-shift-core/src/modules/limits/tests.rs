@@ -106,6 +106,47 @@ fn sdk_send_prompt_supplies_the_model_via_file_session() {
     assert_eq!(without[0].model, None);
 }
 
+/// 5.14.x（#155）：额度耗尽错误只留在 SDK 会话日志的 `runtime.applyStopReason` 行里
+/// （`errorMessageMetaPreview` 内嵌官方 6004 错误正文/重置时刻）。即使消息尾部的
+/// `(requestId/sessionId)` 因 286 字符预览上限被截断，也要能从行首 `conversationId` 恢复会话身份。
+#[test]
+fn sdk_stop_reason_quota_preview_is_parsed() {
+    let session = "b3df1149-8a3f-4d73-b7a4-c71c46e15762";
+    let details = cn_quota_with(session, CN_REQUEST, "2026-09-17 17:59:27");
+    let full = format!(
+        "2026-09-17T09:59:27.321Z runtime.applyStopReason {{\"conversationId\":\"{session}\",\"instanceId\":\"ci-1\",\"event\":\"TURN_ERROR\",\"stopReason\":\"error\",\"errorMessageMetaPreview\":\"{{\\\"code\\\":-32003,\\\"data\\\":{{\\\"code\\\":6004,\\\"statusCode\\\":429,\\\"details\\\":\\\"{details}\\\"}}}}\"}}"
+    );
+    let scan = |line: &str| {
+        let text = [
+            "2026-09-17T09:59:20.657Z method:sendPrompt {\"instanceId\":\"ci-3\",\"modelId\":\"hy4-preview-f\"}"
+                .to_string(),
+            line.to_string(),
+        ]
+        .join("\n");
+        dedupe(scan_text_scoped(
+            &text,
+            LogFormat::WorkBuddy,
+            AuthMarker::None,
+            Some(session),
+        ))
+    };
+
+    let events = scan(&full);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].session_id.as_deref(), Some(session));
+    assert_eq!(events[0].model.as_deref(), Some("hy4-preview-f"));
+    assert_eq!(events[0].reset_at, CN_RESET_AT);
+
+    // 模拟预览截断：尾部 `(requestId/sessionId)` 被砍掉，行首 `conversationId` 仍能兜底。
+    let truncated = format!(
+        "2026-09-17T09:59:27.321Z runtime.applyStopReason {{\"conversationId\":\"{session}\",\"instanceId\":\"ci-1\",\"event\":\"TURN_ERROR\",\"errorMessageMetaPreview\":\"429 您的使用量已超出频率限制，将在 2026-09-17 17:59:27 UTC+8 重置，您也可以切换其他模型继续使用。 (34fccb8a\"}}"
+    );
+    let events = scan(&truncated);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].session_id.as_deref(), Some(session));
+    assert_eq!(events[0].reset_at, CN_RESET_AT);
+}
+
 /// SDK 文件会话身份必须落在 `logs/<日期>/sdk/conversations/<UUID>.log` 形态上：
 /// 别的目录下的 UUID 文件名（以及 SDK 目录里的非 UUID 名）都不得当会话 id 用。
 #[test]
@@ -1809,8 +1850,10 @@ fn registered_settings(marker: &str) -> String {
 /// 逐来源判定扫描范围（注入 tempdir 路径，不触碰真实配置）：
 ///
 /// - 数据根不存在 → 不扫（也不因其缺失而报错）；
-/// - 数据根存在且该处未注册 hook → 扫（某处注册失败只有那一处回退）；
-/// - 数据根存在且已注册 hook → 不扫（交给事件通路）；
+/// - CLI 数据根存在且该处未注册 hook → 扫（某处注册失败只有那一处回退）；
+/// - CLI 数据根存在且已注册 hook → 不扫（交给事件通路）；
+/// - WorkBuddy 数据根存在即扫（无论 hook 是否注册：5.14.1+ 的限额错误只在 SDK 日志里
+///   留全官方文案，hook 可能缺文案，日志作为补充）；
 /// - IDE 数据根存在且 `scanIdeLogs` 开启 → 扫（IDE 的 429 不触发任何事件）。
 #[test]
 fn scan_scope_is_decided_per_source() {
@@ -1866,14 +1909,21 @@ fn scan_scope_is_decided_per_source() {
     std::fs::write(wb_cn.join(SETTINGS_FILE_NAME), &registered).expect("注册 WorkBuddy");
     let scope = scan_scope(&roots, true);
     assert!(!scope.contains(ScanSource::Cli));
-    assert!(!scope.contains(ScanSource::WorkBuddy(WbVariant::Cn)));
+    assert!(
+        scope.contains(ScanSource::WorkBuddy(WbVariant::Cn)),
+        "WorkBuddy 已注册 hook 也扫日志（5.14.x 限额文案补充）"
+    );
+    assert!(
+        !scope.contains(ScanSource::WorkBuddy(WbVariant::Ai)),
+        "WorkBuddy 数据根不存在仍不扫"
+    );
     assert!(scope.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Intl)));
     assert!(scope.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Cn)));
 
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// `scanIdeLogs = false` **只关两个 IDE**：CLI / WorkBuddy 的逐来源判定完全不变。
+/// `scanIdeLogs = false` **只关两个 IDE**：CLI 的逐来源判定与 WorkBuddy 的日志扫描不受影响。
 #[test]
 fn ide_scan_switch_excludes_only_the_two_ide_sources() {
     let dir = temp_dir("ide-switch");
@@ -1891,7 +1941,7 @@ fn ide_scan_switch_excludes_only_the_two_ide_sources() {
 
     let roots = scan_roots_for(&dir, &marker);
 
-    // 关闭：两个 IDE 一个都不扫；CLI（已注册）仍不扫、WorkBuddy（未注册）仍回退扫描。
+    // 关闭：两个 IDE 一个都不扫；CLI（已注册）仍不扫、WorkBuddy 仍扫（不受 IDE 开关影响）。
     let off = scan_scope(&roots, false);
     assert!(!off.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Intl)));
     assert!(!off.contains(ScanSource::Ide(CodeBuddyIdeFlavor::Cn)));
@@ -1901,7 +1951,7 @@ fn ide_scan_switch_excludes_only_the_two_ide_sources() {
     );
     assert!(
         off.contains(ScanSource::WorkBuddy(WbVariant::Cn)),
-        "未接 hook 的档位仍回退日志扫描"
+        "WorkBuddy 日志扫描不受 IDE 开关影响"
     );
 
     // 重新开启 → 两个 IDE 回到范围（是关闭时的超集）。

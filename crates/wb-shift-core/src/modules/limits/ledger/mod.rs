@@ -165,7 +165,8 @@ impl ScanRoots {
 /// 两条通路合并：
 /// - **hook 通路**（CLI / WorkBuddy 两档位）：事件驱动、实时归因，由 `rate_limit_events` 持有；
 /// - **日志扫描**（两个 IDE 与 VS Code 插件宿主只走这条，受 `scanIdeLogs` 开关约束；
-///   CLI / WorkBuddy 只在「该处未注册 hook」时回退扫描）：
+///   CLI 只在「该处未注册 hook」时回退扫描；**WorkBuddy 始终扫描**，作为 5.14.1+ 新限额
+///   提示下 hook 可能缺少文案的补充，同一事件由 `build_payload` 去重）：
 ///   按 `SCAN_MIN_INTERVAL_MS` 节流，合并后的 `scannedAt` 是**最近一次真实扫描**的时刻
 ///   （前端据此节流）。
 ///
@@ -175,11 +176,12 @@ pub fn get_rate_limits() -> Value {
     // 限额监听关闭时不再扫日志（hook 信号照常入账，由后端持有）。
     let enabled = crate::modules::rate_limit_events::rate_limit_enabled();
     // 「扫描 CodeBuddy IDE 日志」是独立开关：关闭后两个 IDE 一律不入 scope，
-    // CLI / WorkBuddy 的逐来源判定（hook 未接上则回退日志）不受影响。
+    // CLI 的逐来源判定（hook 未接上则回退日志）与 WorkBuddy 的日志补充扫描不受影响。
     let scan_ide_logs = scan_ide_logs_enabled();
-    // 逐来源判定：不存在的客户端不参与扫描；已注册 hook 的来源交给事件通路。
+    // 逐来源判定：不存在的客户端不参与扫描；CLI 已注册 hook 时交给事件通路，
+    // WorkBuddy 始终扫日志（见 `scan_scope` 的说明）。
     // 装 / 卸 hook 只作废缓存（`invalidate_scan_cache`），下一次按当前范围重算 ——
-    // 安装使范围收窄、卸载使范围扩大，都不需要强制全来源，也不补扫接入前的历史。
+    // 不强制全来源，也不补扫接入前的历史。
     let scope = scan_scope(&ScanRoots::real(), scan_ide_logs);
     let (scanned_at, mut resolved) = cached_scan(scope, now, enabled);
     resolved.extend(crate::modules::rate_limit_events::hook_entries(now));

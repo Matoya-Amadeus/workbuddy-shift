@@ -26,14 +26,23 @@ pub(crate) const SCAN_MIN_INTERVAL_MS: i64 = 5 * 60 * 1000;
 
 /// 逐来源扫描范围：
 ///
-/// - CLI / WorkBuddy(x)：数据根存在 **且** 该处配置未注册本工具 hook —— 某处注册失败
+/// - CLI：数据根存在 **且** 该处配置未注册本工具 hook —— 某处注册失败
 ///   （非法 JSON / 用户手删条目）时只有那一处回退日志扫描，其余来源继续走事件通路；
+/// - WorkBuddy(x)：数据根存在即扫（**不因已注册 hook 而跳过**）。5.14.1 起客户端把
+///   额度耗尽错误改成自己重绘，hook 的 `last_assistant_message` 在部分场景只剩上一条正常
+///   回复；但客户端 SDK 会话日志里的 `runtime.applyStopReason … errorMessageMetaPreview`
+///   仍带官方错误正文、重置时刻与身份段（#155）。只走 hook 会漏掉这类限额；日志通路
+///   与 hook 条目在 `build_payload` 按 `(账号, 模型)` 取 `resetAt` 最大者，重复无副作用；
 /// - IDE(x) / 插件宿主：`scan_ide_logs` 开启 **且** 日志根存在才扫（这两类的 429 不触发任何
 ///   事件，日志是唯一数据源；开关关闭时一律不入范围）。
 pub(crate) fn scan_scope(roots: &ScanRoots, scan_ide_logs: bool) -> ScanScope {
     let mut scope = ScanScope::NONE;
     for (source, data_root, settings) in &roots.hook_sources {
-        if needs_log_scan(data_root, settings, &roots.marker) {
+        let include = match source {
+            ScanSource::WorkBuddy(_) => data_root.is_dir(),
+            _ => needs_log_scan(data_root, settings, &roots.marker),
+        };
+        if include {
             scope.insert(*source);
         }
     }
@@ -83,9 +92,8 @@ pub(crate) static SCAN_CACHE: Mutex<Option<ScanCache>> = Mutex::new(None);
 
 /// 扫描缓存作废：下一次 `get_rate_limits()` 按**当前来源 scope** 重算。
 ///
-/// 装 / 卸 hook 与 `scanIdeLogs` 这类范围变更共用这一条：安装使范围收窄
-/// （该来源改走事件通路）、卸载使范围扩大（回到日志扫描），两种变化都由「按当前 scope
-/// 重算」覆盖，不需要为任何一方强制全来源扫描 —— 也不为接入 hook 之前的历史补扫。
+/// 装 / 卸 hook 与 `scanIdeLogs` 这类范围变更共用这一条：每次都会按当前 scope 重算，
+/// 不强制全来源、也不为接入 hook 之前的历史补扫。
 pub fn invalidate_scan_cache() {
     // 进程内可重建缓存：中毒时取回旧值并直接清空，下一次调用会重新扫描。
     *locks::recover(&SCAN_CACHE) = None;
@@ -119,7 +127,8 @@ pub(crate) fn cached_scan(
     (now, entries)
 }
 
-/// 按范围扫描日志：只扫 `scope` 里的来源（已注册 hook 的来源由事件通路负责）。
+/// 按范围扫描日志：只扫 `scope` 里的来源（CLI 已注册 hook 时由事件通路负责；
+/// WorkBuddy 始终扫日志，作为 hook 的补充）。
 pub(crate) fn scan_sources(scope: ScanScope) -> Vec<Resolved> {
     let mut resolved = Vec::new();
     // ① WorkBuddy 两档位：日期目录枚举 + `sessions` 表归因（现有行为不变）。
