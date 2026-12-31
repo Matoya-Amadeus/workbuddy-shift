@@ -55,10 +55,20 @@ fn current_device_id(variant: WbVariant) -> Option<String> {
     device_id_at(&home_dir(), variant)
 }
 
+/// 与官方 `stripLocalSuffix`（`/\.local$/i`）一致：只剥一次尾部 `.local`，大小写不敏感。
+fn strip_local_suffix(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 6 && bytes[bytes.len() - 6..].eq_ignore_ascii_case(b".local") {
+        &name[..bytes.len() - 6]
+    } else {
+        name
+    }
+}
+
 /// 与 JS `encodeURIComponent` 等价（仅保留 `A-Za-z0-9-_.!~*'()`）；超长先按字符截 64 个码点。
 pub(crate) fn encode_device_name(name: &str) -> Option<String> {
-    let trimmed = name.trim().trim_end_matches(".local");
-    let clipped: String = trimmed.chars().take(64).collect();
+    let stripped = strip_local_suffix(name.trim());
+    let clipped: String = stripped.chars().take(64).collect();
     if clipped.is_empty() {
         return None;
     }
@@ -76,17 +86,41 @@ pub(crate) fn encode_device_name(name: &str) -> Option<String> {
     Some(encoded)
 }
 
-fn raw_device_name() -> Option<String> {
+fn command_output(program: &str, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8(output.stdout).ok()?;
+    let trimmed = name.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn raw_device_name_fallback() -> Option<String> {
     for key in ["COMPUTERNAME", "HOSTNAME"] {
         if let Ok(value) = std::env::var(key) {
-            if !value.trim().is_empty() {
-                return Some(value);
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
     }
-    let output = std::process::Command::new("hostname").output().ok()?;
-    let name = String::from_utf8(output.stdout).ok()?;
-    (!name.trim().is_empty()).then_some(name)
+    command_output("hostname", &[])
+}
+
+/// 与官方 `getFriendlyDeviceName()` 对齐：macOS 优先读 `scutil --get ComputerName`
+/// （与 `hostname` 常常不同），失败时回退环境变量 / `hostname`；不写任何文件。
+#[cfg(target_os = "macos")]
+fn raw_device_name() -> Option<String> {
+    command_output("scutil", &["--get", "ComputerName"]).or_else(raw_device_name_fallback)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn raw_device_name() -> Option<String> {
+    raw_device_name_fallback()
 }
 
 fn device_name() -> Option<String> {
@@ -361,5 +395,40 @@ mod tests {
             session_report_url(WbVariant::Ai),
             "https://www.workbuddy.ai/v2/plugin/auth/sessions/report"
         );
+    }
+
+    /// 官方 `getFriendlyDeviceName` / `stripLocalSuffix` 用 `/\.local$/i` 只剥一次尾部后缀；
+    /// Shift 侧 `X-Device-Name` 必须与之逐字一致，才能在「登录设备管理」里认成同一台设备。
+    #[test]
+    fn encode_device_name_strips_local_suffix_case_insensitively_once() {
+        assert_eq!(encode_device_name("Mac.local"), Some("Mac".into()));
+        assert_eq!(encode_device_name("Mac.Local"), Some("Mac".into()));
+        assert_eq!(encode_device_name("Mac.LOCAL"), Some("Mac".into()));
+        assert_eq!(
+            encode_device_name("Mac.local.local"),
+            Some("Mac.local".into())
+        );
+        assert_eq!(
+            encode_device_name("中文-PC.local"),
+            Some("%E4%B8%AD%E6%96%87-PC".into())
+        );
+    }
+
+    /// macOS 上官方 `getFriendlyDeviceName()` 读 `scutil --get ComputerName`（失败才回退
+    /// `os.hostname()`）；本机实测两者常常完全不同，用 hostname 会让设备名在服务端对不上。
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_device_name_prefers_scutil_computer_name() {
+        let output = std::process::Command::new("scutil")
+            .args(["--get", "ComputerName"])
+            .output()
+            .expect("scutil 可用");
+        let expected = String::from_utf8(output.stdout)
+            .expect("UTF-8 ComputerName")
+            .trim()
+            .to_string();
+        assert!(!expected.is_empty());
+        assert_eq!(raw_device_name().as_deref(), Some(expected.as_str()));
+        assert_eq!(device_name(), encode_device_name(&expected));
     }
 }
